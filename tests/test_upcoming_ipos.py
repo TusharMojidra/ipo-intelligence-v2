@@ -70,3 +70,36 @@ def test_upcoming_ipo_with_phase2_inputs_predicts_both():
     assert "range_upper" in result
     assert "models_breakdown" in result
     assert len(result["models_breakdown"]) >= 5
+
+
+def test_investorgain_parser_handles_repeated_header_rows(monkeypatch):
+    """Ensure mid-table repeated <th> header rows do not truncate active IPOs below them."""
+    import datetime
+    from unittest.mock import MagicMock
+    from src import upcoming_ipo_fetcher as fetcher
+
+    today = datetime.date.today()
+    open_d = (today - datetime.timedelta(days=1)).strftime("%d-%b").lstrip("0")
+    close_d = today.strftime("%d-%b").lstrip("0")
+    list_d = (today + datetime.timedelta(days=3)).strftime("%d-%b").lstrip("0")
+
+    html = f"""
+    <table>
+      <tr><th>Name</th><th>GMP</th><th>Rating</th><th>Sub</th><th>Price</th><th>IPO Size</th><th>Lot</th><th>Open</th><th>Close</th><th>BoA</th><th>Listing</th></tr>
+      <tr><td>Alpha Corp IPO U</td><td>₹10 (5.0%)</td><td>🔥</td><td>-</td><td>200</td><td>₹500 Cr</td><td>50</td><td>{list_d}</td><td>{list_d}</td><td>{list_d}</td><td>{list_d}</td></tr>
+      <tr><th>Name</th><th>GMP</th><th>Rating</th><th>Sub</th><th>Price</th><th>IPO Size</th><th>Lot</th><th>Open</th><th>Close</th><th>BoA</th><th>Listing</th></tr>
+      <tr><td>Encube Ethicals IPO CT</td><td>₹230 (35.01%)</td><td>🔥🔥🔥🔥</td><td>31.38x</td><td>657</td><td>₹2830.79 Cr</td><td>22</td><td>{open_d}</td><td>{close_d}</td><td>{list_d}</td><td>{list_d}</td></tr>
+    </table>
+    """
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.text = html
+    monkeypatch.setattr(fetcher.requests, "get", lambda *a, **kw: mock_resp)
+
+    items = fetcher.fetch_live_investorgain_ipos()
+    names = [i["company_name"] for i in items]
+    assert "Alpha Corp" in names
+    assert "Encube Ethicals" in names
+    encube = next(i for i in items if i["company_name"] == "Encube Ethicals")
+    assert encube["status"] == "Bidding Open"
+    assert encube["gmp_percent"] == 35.01

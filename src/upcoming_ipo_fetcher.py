@@ -357,10 +357,10 @@ def fetch_live_investorgain_ipos() -> List[Dict[str, Any]]:
         today = datetime.date.today()
 
         for row in rows[1:]:
-            # If we reach the second table header (past listed IPOs), stop
+            # Skip repeated mid-table header rows instead of stopping early
             th_cols = [c.get_text(strip=True) for c in row.find_all('th')]
             if th_cols and 'Name' in th_cols[0]:
-                break
+                continue
 
             # Strip small tags (which contain 'GMP: XX') before getting cell text
             for s in row.find_all('small'):
@@ -430,6 +430,9 @@ def fetch_live_investorgain_ipos() -> List[Dict[str, Any]]:
 
             slug = re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')
 
+            gmp_pct_match = re.search(r'\(([-+]?\d+(?:\.\d+)?)%\)', gmp_raw or '')
+            gmp_pct = float(gmp_pct_match.group(1)) if gmp_pct_match else 0.0
+
             parsed.append({
                 "id": slug,
                 "company_name": name,
@@ -446,7 +449,7 @@ def fetch_live_investorgain_ipos() -> List[Dict[str, Any]]:
                 "sector": "Industrial / Diversified" if category == "SME" else "Mainboard Commercial",
                 "lead_manager": "Registered Merchant Banker",
                 "gmp": gmp_raw if gmp_raw else "TBA",
-                "gmp_percent": 0.0,
+                "gmp_percent": gmp_pct,
                 "lot_size": int(parse_numeric(lot_raw) or 100),
                 "fresh_issue": round(size * 0.8, 2),
                 "ofs": round(size * 0.2, 2),
@@ -570,29 +573,6 @@ def fetch_upcoming_ipos(force_live: bool = False) -> Dict[str, Any]:
     # Sort order: Bidding Open first, then Bidding Closed (awaiting listing), then Upcoming, then Pre-IPO Filed
     status_priority = {'Bidding Open': 0, 'Bidding Closed': 1, 'Upcoming': 2, 'Pre-IPO Filed': 3}
     all_ipos.sort(key=lambda x: (status_priority.get(x.get('status', ''), 4), -x.get('issue_size', 0)))
-
-    # 4. Attach live macro market context
-    market_ctx = get_live_market_context()
-    for ipo in all_ipos:
-        ipo['market_context'] = market_ctx
-
-    payload = {
-        "status": "success",
-        "total_count": len(all_ipos),
-        "cached_at": time.time(),
-        "last_updated": datetime.datetime.now().strftime("%d %b %Y, %I:%M %p IST"),
-        "market_regime": market_ctx,
-        "ipos": all_ipos
-    }
-
-    # Save to disk cache
-    try:
-        with open(CACHE_FILE, 'w', encoding='utf-8') as f:
-            json.dump(payload, f, indent=2, ensure_ascii=False)
-    except Exception as e:
-        print(f"Cache write error: {e}")
-
-    return payload
 
     # 4. Attach live macro market context
     market_ctx = get_live_market_context()
