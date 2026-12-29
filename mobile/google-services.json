@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "825273043187",
+    "project_id": "ipo-predictor",
+    "storage_bucket": "ipo-predictor.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:825273043187:android:49de8f595c01dba36e8f86",
+        "android_client_info": {
+          "package_name": "com.ipointelligence.predictor"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDaogPVwtH_IgMpcPTPVFxz7_UziPHpXxc"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
