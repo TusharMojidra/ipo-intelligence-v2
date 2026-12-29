@@ -34,6 +34,7 @@ class User(Base):
     sessions = relationship("UserSession", back_populates="user", cascade="all, delete-orphan")
     verification_tokens = relationship("EmailVerificationToken", back_populates="user", cascade="all, delete-orphan")
     reset_tokens = relationship("PasswordResetToken", back_populates="user", cascade="all, delete-orphan")
+    push_devices = relationship("PushDevice", back_populates="user", cascade="all, delete-orphan")
 
     def __repr__(self):
         return f"<User {self.email}>"
@@ -171,3 +172,32 @@ class FeedbackSubmission(Base):
 
     def __repr__(self):
         return f"<FeedbackSubmission {self.feedback_id} from {self.email} ({self.category})>"
+
+
+class PushDevice(Base):
+    __tablename__ = "push_devices"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    expo_push_token = Column(String(255), unique=True, index=True, nullable=False)
+    platform = Column(String(30), default="android", nullable=False)
+    notify_open = Column(Boolean, default=True, nullable=False)
+    notify_gain = Column(Boolean, default=True, nullable=False)
+    notify_listing = Column(Boolean, default=False, nullable=False)
+    scope = Column(String(20), default="all", nullable=False)  # 'all' | 'mainboard' | 'watchlist'
+    updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False)
+
+    user = relationship("User", back_populates="push_devices")
+
+
+class SentNotificationLog(Base):
+    __tablename__ = "sent_notification_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    ipo_key = Column(String(120), nullable=False)
+    event_type = Column(String(40), nullable=False)  # 'open' | 'gain_ready' | 'listed'
+    sent_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("ipo_key", "event_type", name="uix_sent_notif_ipo_event"),
+    )

@@ -128,3 +128,25 @@ class ContactInfoResponse(BaseModel):
     version: str
     support_sla: str
     channels: Dict[str, str]
+
+
+class PushDeviceUpsert(BaseModel):
+    expo_push_token: str = Field(..., min_length=15, max_length=255)
+    platform: str = Field("android", pattern=r"^(android|ios|web)$")
+    notify_open: bool = True
+    notify_gain: bool = True
+    notify_listing: bool = False
+    scope: str = Field("all", pattern=r"^(all|mainboard|watchlist)$")
+
+
+class PushDeviceResponse(BaseModel):
+    id: int
+    expo_push_token: str
+    platform: str
+    notify_open: bool
+    notify_gain: bool
+    notify_listing: bool
+    scope: str
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)

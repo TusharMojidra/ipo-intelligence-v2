@@ -5,12 +5,14 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
 from backend.db import get_db
-from backend.models import User, UserWatchlist, SavedSimulation
+from backend.models import User, UserWatchlist, SavedSimulation, PushDevice
 from backend.schemas import (
     WatchlistCreate,
     WatchlistResponse,
     SimulationCreate,
-    SimulationResponse
+    SimulationResponse,
+    PushDeviceUpsert,
+    PushDeviceResponse,
 )
 from backend.security import get_current_user, get_verified_user
 
@@ -125,3 +127,69 @@ def delete_saved_simulation(sim_id: int, current_user: User = Depends(get_verifi
     db.delete(entry)
     db.commit()
     return {"message": "Simulation deleted successfully", "success": True}
+
+
+# --- PUSH NOTIFICATION TOKEN & PREFERENCES ---
+
+def _is_valid_expo_token(token: str) -> bool:
+    t = token.strip()
+    return (t.startswith("ExponentPushToken[") or t.startswith("ExpoPushToken[")) and t.endswith("]") and len(t) > 20
+
+
+@router.get("/push-token", response_model=List[PushDeviceResponse])
+def get_push_devices(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """List registered push notification devices and alert preferences for the user."""
+    return db.query(PushDevice).filter(PushDevice.user_id == current_user.id).all()
+
+
+@router.post("/push-token", response_model=PushDeviceResponse)
+def upsert_push_device(
+    payload: PushDeviceUpsert,
+    current_user: User = Depends(get_verified_user),
+    db: Session = Depends(get_db),
+):
+    """Register or update an Expo push token and alert preferences for the user."""
+    token = payload.expo_push_token.strip()
+    if not _is_valid_expo_token(token):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid Expo push token.")
+
+    device = db.query(PushDevice).filter(PushDevice.expo_push_token == token).first()
+    if device is None:
+        device = PushDevice(
+            user_id=current_user.id,
+            expo_push_token=token,
+            platform=payload.platform,
+            notify_open=payload.notify_open,
+            notify_gain=payload.notify_gain,
+            notify_listing=payload.notify_listing,
+            scope=payload.scope,
+        )
+        db.add(device)
+    else:
+        device.user_id = current_user.id
+        device.platform = payload.platform
+        device.notify_open = payload.notify_open
+        device.notify_gain = payload.notify_gain
+        device.notify_listing = payload.notify_listing
+        device.scope = payload.scope
+
+    db.commit()
+    db.refresh(device)
+    return device
+
+
+@router.delete("/push-token")
+def delete_push_device(
+    token: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Unregister a device push token (called on sign-out)."""
+    entry = db.query(PushDevice).filter(
+        PushDevice.user_id == current_user.id,
+        PushDevice.expo_push_token == token.strip(),
+    ).first()
+    if entry:
+        db.delete(entry)
+        db.commit()
+    return {"success": True}

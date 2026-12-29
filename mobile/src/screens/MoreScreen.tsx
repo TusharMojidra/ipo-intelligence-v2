@@ -6,6 +6,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
@@ -16,7 +17,12 @@ import { DuotoneIcon, DuotoneIconName } from '../components/DuotoneIcon';
 import { LegalDisclaimerModal } from '../components/LegalDisclaimerModal';
 import { SpringPressable } from '../components/Motion';
 import { AppColors } from '../theme';
-import { UserProfile } from '../types';
+import {
+  NotificationPermissionState,
+  ReminderPrefs,
+  ReminderScope,
+  UserProfile,
+} from '../types';
 
 interface Props {
   colors: AppColors;
@@ -24,6 +30,11 @@ interface Props {
   onLogout: () => void;
   onDeleteAccount: () => Promise<void>;
   onOpenSettings?: () => void;
+  reminderPrefs: ReminderPrefs;
+  permissionStatus: NotificationPermissionState;
+  scheduledCount: number;
+  onUpdateReminderPrefs: (next: ReminderPrefs) => void;
+  onEnableNotifications: () => Promise<void>;
 }
 
 const GUIDE_STEPS: {
@@ -69,6 +80,11 @@ export const MoreScreen: React.FC<Props> = ({
   onLogout,
   onDeleteAccount,
   onOpenSettings,
+  reminderPrefs,
+  permissionStatus,
+  scheduledCount,
+  onUpdateReminderPrefs,
+  onEnableNotifications,
 }) => {
   const [openStep, setOpenStep] = useState<number>(0);
   const [deleting, setDeleting] = useState(false);
@@ -209,6 +225,152 @@ export const MoreScreen: React.FC<Props> = ({
       </View>
 
       <LegalDisclaimerModal visible={showLegal} colors={colors} onClose={() => setShowLegal(false)} />
+
+      {/* IPO Reminders & Permissions */}
+      <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }]}>
+        <View style={styles.guideHeader}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Ionicons name="notifications-outline" size={18} color={colors.accent} />
+            <Text style={[styles.sectionTitle, { color: colors.text }]}>IPO Reminders</Text>
+          </View>
+          {permissionStatus === 'granted' ? (
+            <View style={[styles.noGmpPill, { backgroundColor: colors.positiveSoft }]}>
+              <Text style={[styles.noGmpTxt, { color: colors.positive }]}>Alerts On</Text>
+            </View>
+          ) : permissionStatus === 'web' ? (
+            <View style={[styles.noGmpPill, { backgroundColor: colors.cardSubtle }]}>
+              <Text style={[styles.noGmpTxt, { color: colors.textMuted }]}>Mobile Only</Text>
+            </View>
+          ) : (
+            <Pressable
+              onPress={() =>
+                permissionStatus === 'denied' ? Linking.openSettings() : void onEnableNotifications()
+              }
+              style={[styles.noGmpPill, { backgroundColor: colors.accentSoft }]}
+            >
+              <Text style={[styles.noGmpTxt, { color: colors.accent }]}>
+                {permissionStatus === 'denied' ? 'Open Settings' : 'Allow Alerts'}
+              </Text>
+            </Pressable>
+          )}
+        </View>
+
+        <Text style={{ color: colors.textMuted, fontSize: 12 }}>
+          Customize which IPO alerts you receive and your closing-day reminder time
+        </Text>
+
+        {(
+          [
+            ['notifyOpen', 'IPO Opens Today', 'Push when an IPO opens for bidding'],
+            ['notifyGain', 'Est. Gain Ready', 'Push when closed IPO unlocks full prediction'],
+            ['notifyClosing', 'Last Day Reminder', 'Local phone alert on closing morning'],
+            ['notifyListing', 'Listing Day Result', 'Push when closed IPO debuts in Track Record'],
+          ] as const
+        ).map(([key, title, desc]) => (
+          <View key={key} style={[styles.prefRow, { borderTopColor: colors.border }]}>
+            <View style={{ flex: 1, paddingRight: 8 }}>
+              <Text style={{ color: colors.text, fontSize: 13, fontWeight: '700' }}>{title}</Text>
+              <Text style={{ color: colors.textMuted, fontSize: 11 }}>{desc}</Text>
+            </View>
+            <Switch
+              value={reminderPrefs[key]}
+              onValueChange={async (val) => {
+                if (val && permissionStatus !== 'granted' && permissionStatus !== 'web') {
+                  await onEnableNotifications();
+                }
+                onUpdateReminderPrefs({ ...reminderPrefs, [key]: val });
+              }}
+              trackColor={{ false: colors.border, true: colors.accent }}
+              thumbColor="#FFFFFF"
+            />
+          </View>
+        ))}
+
+        <View style={{ gap: 6, marginTop: 2 }}>
+          <Text style={{ color: colors.textMuted, fontSize: 11, fontWeight: '700' }}>Notify For</Text>
+          <View style={styles.chipRow}>
+            {(
+              [
+                ['all', 'All IPOs'],
+                ['mainboard', 'Mainboard'],
+                ['watchlist', 'Watchlist Only'],
+              ] as [ReminderScope, string][]
+            ).map(([val, label]) => {
+              const active = reminderPrefs.scope === val;
+              return (
+                <Pressable
+                  key={val}
+                  onPress={() => onUpdateReminderPrefs({ ...reminderPrefs, scope: val })}
+                  style={[
+                    styles.choiceChip,
+                    {
+                      backgroundColor: active ? colors.accentSoft : colors.cardSubtle,
+                      borderColor: active ? colors.accent : colors.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      color: active ? colors.accent : colors.textMuted,
+                      fontSize: 11,
+                      fontWeight: '700',
+                    }}
+                  >
+                    {label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+
+        {reminderPrefs.notifyClosing ? (
+          <View style={{ gap: 6 }}>
+            <Text style={{ color: colors.textMuted, fontSize: 11, fontWeight: '700' }}>
+              Last Day Reminder Time
+            </Text>
+            <View style={styles.chipRow}>
+              {(
+                [
+                  [10, '10:00 AM'],
+                  [13, '1:00 PM'],
+                  [15, '3:00 PM'],
+                ] as const
+              ).map(([hr, label]) => {
+                const active = reminderPrefs.closingHour === hr;
+                return (
+                  <Pressable
+                    key={hr}
+                    onPress={() => onUpdateReminderPrefs({ ...reminderPrefs, closingHour: hr })}
+                    style={[
+                      styles.choiceChip,
+                      {
+                        backgroundColor: active ? colors.accentSoft : colors.cardSubtle,
+                        borderColor: active ? colors.accent : colors.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color: active ? colors.accent : colors.textMuted,
+                        fontSize: 11,
+                        fontWeight: '700',
+                      }}
+                    >
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            {permissionStatus === 'granted' ? (
+              <Text style={{ color: colors.positive, fontSize: 11, fontWeight: '600' }}>
+                {scheduledCount} closing reminder{scheduledCount === 1 ? '' : 's'} scheduled on this phone
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
+      </View>
 
       {/* Quick User Guide */}
       <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }]}>
@@ -378,5 +540,18 @@ const styles = StyleSheet.create({
   stepTagTxt: { fontSize: 10, fontWeight: '800' },
   stepBodyWrap: { borderTopWidth: 1, paddingTop: 8 },
   stepBody: { fontSize: 12, lineHeight: 18 },
+  prefRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingTop: 10,
+    borderTopWidth: 1,
+  },
+  chipRow: { flexDirection: 'row', gap: 8, flexWrap: 'wrap' },
+  choiceChip: {
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
   smallBtn: { flex: 1, height: 38, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
 });

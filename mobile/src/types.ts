@@ -87,3 +87,16 @@ export interface WatchlistItem {
   symbol?: string | null;
   created_at: string;
 }
+
+export type ReminderScope = 'all' | 'mainboard' | 'watchlist';
+
+export type NotificationPermissionState = 'granted' | 'denied' | 'undetermined' | 'web';
+
+export interface ReminderPrefs {
+  notifyOpen: boolean;
+  notifyGain: boolean;
+  notifyClosing: boolean;
+  notifyListing: boolean;
+  scope: ReminderScope;
+  closingHour: 10 | 13 | 15;
+}

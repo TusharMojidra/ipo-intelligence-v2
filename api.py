@@ -1,6 +1,7 @@
 import os
 import sys
 import time
+import hmac
 import threading
 import urllib.parse
 from collections import defaultdict
@@ -45,6 +46,7 @@ from backend.routers.auth import router as auth_router
 from backend.routers.user_data import router as user_data_router
 from backend.security import get_optional_current_user, get_real_client_ip, get_verified_user, get_admin_user
 from backend.models import User, FeedbackSubmission
+from backend.notifications import dispatch_ipo_notifications
 from backend.schemas import FeedbackCreate, FeedbackResponse, ContactInfoResponse
 from backend.email_service import send_feedback_email
 
@@ -1250,6 +1252,25 @@ def companion_chat(req: CompanionChatRequest, request: Request):
 
     history_dicts = [{"role": m.role, "content": m.content} for m in (req.history or [])]
     return query_groq_companion(req.message, history=history_dicts, context=req.context)
+
+
+@app.post("/api/internal/dispatch-alerts")
+def trigger_dispatch_alerts(request: Request, db: Session = Depends(get_db)):
+    """Secret-protected cron hook to send deduplicated Expo push alerts."""
+    expected = os.getenv("INTERNAL_CRON_SECRET", "").strip()
+    provided = (request.headers.get("x-cron-secret") or "").strip()
+    if not expected:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Alert cron secret not configured.")
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid cron secret.")
+
+    upcoming_data = get_upcoming_ipos(force_live=True)
+    history_items = get_history(force_live=True)
+    return dispatch_ipo_notifications(
+        db=db,
+        upcoming_ipos=upcoming_data.get("ipos", []),
+        history_items=history_items if isinstance(history_items, list) else [],
+    )
 
 
 @app.get("/robots.txt", response_class=PlainTextResponse)

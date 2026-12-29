@@ -11,6 +11,7 @@ import {
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
+import * as Notifications from 'expo-notifications';
 import * as SecureStore from 'expo-secure-store';
 import { Ionicons } from '@expo/vector-icons';
 import { ClerkProvider, useAuth, useClerk, useUser } from '@clerk/expo';
@@ -20,6 +21,17 @@ import { DuotoneIcon, DuotoneIconName } from './src/components/DuotoneIcon';
 import { IpoDetailModal } from './src/components/IpoDetailModal';
 import { LegalDisclaimerModal } from './src/components/LegalDisclaimerModal';
 import { SettingsModal } from './src/components/SettingsModal';
+import {
+  DEFAULT_REMINDER_PREFS,
+  getNotificationPermissionStatus,
+  loadReminderPrefs,
+  requestNotificationPermission,
+  saveReminderPrefs,
+  setupForegroundNotifications,
+  syncLocalClosingReminders,
+  syncPushTokenWithBackend,
+  unregisterPushToken,
+} from './src/notifications';
 import { AuthScreen } from './src/screens/AuthScreen';
 import { IposScreen } from './src/screens/IposScreen';
 import { MoreScreen } from './src/screens/MoreScreen';
@@ -29,6 +41,8 @@ import { ThemeProvider, useTheme } from './src/theme';
 import {
   HistoricalItem,
   MarketRegime,
+  NotificationPermissionState,
+  ReminderPrefs,
   UpcomingIPO,
   UserProfile,
   WatchlistItem,
@@ -103,6 +117,35 @@ function MainApp() {
   const [prefillIpo, setPrefillIpo] = useState<UpcomingIPO | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [legalPromptOpen, setLegalPromptOpen] = useState(false);
+  const [reminderPrefs, setReminderPrefs] = useState<ReminderPrefs>(DEFAULT_REMINDER_PREFS);
+  const [notifPermission, setNotifPermission] = useState<NotificationPermissionState>(
+    Platform.OS === 'web' ? 'web' : 'undetermined'
+  );
+  const [scheduledCount, setScheduledCount] = useState(0);
+  const askedWatchlistAlertRef = useRef(false);
+
+  useEffect(() => {
+    void setupForegroundNotifications();
+    loadReminderPrefs().then(setReminderPrefs);
+    getNotificationPermissionStatus().then(setNotifPermission);
+  }, []);
+
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+    const sub = Notifications.addNotificationResponseReceivedListener((response) => {
+      const targetName = response.notification.request.content.data?.company_name;
+      if (typeof targetName === 'string') {
+        const match = ipos.find(
+          (i) => i.company_name.toLowerCase() === targetName.toLowerCase()
+        );
+        if (match) {
+          setActiveTab('ipos');
+          setSelectedIpo(match);
+        }
+      }
+    });
+    return () => sub.remove();
+  }, [ipos]);
 
   useEffect(() => {
     setTokenProvider(() => getToken());
@@ -198,6 +241,34 @@ function MainApp() {
     [watchlist]
   );
 
+  const handleEnableNotifications = useCallback(async () => {
+    const nextPerm = await requestNotificationPermission();
+    setNotifPermission(nextPerm);
+    if (nextPerm === 'granted') {
+      await syncPushTokenWithBackend(reminderPrefs);
+      const count = await syncLocalClosingReminders(ipos, reminderPrefs, watchlistNames);
+      setScheduledCount(count);
+    }
+  }, [ipos, reminderPrefs, watchlistNames]);
+
+  const handleUpdateReminderPrefs = useCallback(
+    (next: ReminderPrefs) => {
+      setReminderPrefs(next);
+      void saveReminderPrefs(next);
+      if (isSignedIn && notifPermission === 'granted') {
+        void syncPushTokenWithBackend(next);
+        syncLocalClosingReminders(ipos, next, watchlistNames).then(setScheduledCount);
+      }
+    },
+    [ipos, isSignedIn, notifPermission, watchlistNames]
+  );
+
+  useEffect(() => {
+    if (!isSignedIn || notifPermission !== 'granted') return;
+    void syncPushTokenWithBackend(reminderPrefs);
+    syncLocalClosingReminders(ipos, reminderPrefs, watchlistNames).then(setScheduledCount);
+  }, [isSignedIn, ipos, reminderPrefs, watchlistNames, notifPermission]);
+
   const handleToggleWatchlist = async (ipo: UpcomingIPO) => {
     const key = ipo.company_name;
     if (watchlistBusyRef.current.has(key)) return;
@@ -211,6 +282,21 @@ function MainApp() {
         setWatchlist((prev) =>
           prev.some((w) => w.company_name === added.company_name) ? prev : [added, ...prev]
         );
+        if (
+          Platform.OS !== 'web' &&
+          notifPermission === 'undetermined' &&
+          !askedWatchlistAlertRef.current
+        ) {
+          askedWatchlistAlertRef.current = true;
+          Alert.alert(
+            'Get IPO Alerts?',
+            'Allow notifications to receive alerts when IPOs open, close, or unlock Est. Gain.',
+            [
+              { text: 'Not Now', style: 'cancel' },
+              { text: 'Enable Alerts', onPress: () => void handleEnableNotifications() },
+            ]
+          );
+        }
       }
     } catch (e: any) {
       Alert.alert('Watchlist', e?.message || 'Could not update watchlist');
@@ -220,6 +306,7 @@ function MainApp() {
   };
 
   const handleLogout = async () => {
+    await unregisterPushToken();
     await signOut();
     setWatchlist([]);
     setActiveTab('ipos');
@@ -227,6 +314,7 @@ function MainApp() {
 
   const handleDeleteAccount = async () => {
     const uid = clerkUser?.id;
+    await unregisterPushToken();
     await api.deleteAccount();
     try {
       await clerkUser?.delete();
@@ -312,6 +400,11 @@ function MainApp() {
             onLogout={handleLogout}
             onDeleteAccount={handleDeleteAccount}
             onOpenSettings={() => setSettingsOpen(true)}
+            reminderPrefs={reminderPrefs}
+            permissionStatus={notifPermission}
+            scheduledCount={scheduledCount}
+            onUpdateReminderPrefs={handleUpdateReminderPrefs}
+            onEnableNotifications={handleEnableNotifications}
           />
         )}
       </View>

@@ -5,6 +5,7 @@ import {
   HistoricalItem,
   MarketRegime,
   PredictionResult,
+  ReminderPrefs,
   UpcomingIPO,
   UserProfile,
   WatchlistItem,
@@ -189,4 +190,27 @@ export const api = {
     apiFetch<{ success: boolean }>(`/api/user/watchlist/${encodeURIComponent(company_name)}`, {
       method: 'DELETE',
     }),
+
+  savePushDevice: (
+    expo_push_token: string,
+    platform: 'android' | 'ios' | 'web',
+    prefs: ReminderPrefs
+  ) =>
+    apiFetch('/api/user/push-token', {
+      method: 'POST',
+      body: JSON.stringify({
+        expo_push_token,
+        platform,
+        notify_open: prefs.notifyOpen,
+        notify_gain: prefs.notifyGain,
+        notify_listing: prefs.notifyListing,
+        scope: prefs.scope,
+      }),
+    }),
+
+  deletePushDevice: (expo_push_token: string) =>
+    apiFetch<{ success: boolean }>(
+      `/api/user/push-token?token=${encodeURIComponent(expo_push_token)}`,
+      { method: 'DELETE' }
+    ),
 };

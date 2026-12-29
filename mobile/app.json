@@ -15,7 +15,10 @@
     },
     "android": {
       "package": "com.ipointelligence.predictor",
-      "versionCode": 2,
+      "versionCode": 3,
+      "permissions": [
+        "POST_NOTIFICATIONS"
+      ],
       "adaptiveIcon": {
         "backgroundColor": "#0B111B",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -31,6 +34,13 @@
       "expo-secure-store",
       "expo-web-browser",
       "expo-apple-authentication",
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/icon.png",
+          "color": "#00B386"
+        }
+      ],
       "@clerk/expo"
     ],
     "extra": {
