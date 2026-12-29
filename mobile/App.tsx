@@ -122,6 +122,7 @@ function MainApp() {
     Platform.OS === 'web' ? 'web' : 'undetermined'
   );
   const [scheduledCount, setScheduledCount] = useState(0);
+  const [pushSyncError, setPushSyncError] = useState<string | null>(null);
   const askedWatchlistAlertRef = useRef(false);
 
   useEffect(() => {
@@ -245,28 +246,30 @@ function MainApp() {
     const nextPerm = await requestNotificationPermission();
     setNotifPermission(nextPerm);
     if (nextPerm === 'granted') {
-      await syncPushTokenWithBackend(reminderPrefs);
+      const res = await syncPushTokenWithBackend(reminderPrefs);
+      setPushSyncError(res.ok ? null : res.error || 'Push registration failed');
       const count = await syncLocalClosingReminders(ipos, reminderPrefs, watchlistNames);
       setScheduledCount(count);
     }
   }, [ipos, reminderPrefs, watchlistNames]);
 
-  const handleUpdateReminderPrefs = useCallback(
-    (next: ReminderPrefs) => {
-      setReminderPrefs(next);
-      void saveReminderPrefs(next);
-      if (isSignedIn && notifPermission === 'granted') {
-        void syncPushTokenWithBackend(next);
-        syncLocalClosingReminders(ipos, next, watchlistNames).then(setScheduledCount);
-      }
-    },
-    [ipos, isSignedIn, notifPermission, watchlistNames]
-  );
+  const handleUpdateReminderPrefs = useCallback((next: ReminderPrefs) => {
+    setReminderPrefs(next);
+    void saveReminderPrefs(next);
+  }, []);
 
   useEffect(() => {
     if (!isSignedIn || notifPermission !== 'granted') return;
-    void syncPushTokenWithBackend(reminderPrefs);
-    syncLocalClosingReminders(ipos, reminderPrefs, watchlistNames).then(setScheduledCount);
+    let cancelled = false;
+    syncPushTokenWithBackend(reminderPrefs).then((res) => {
+      if (!cancelled) setPushSyncError(res.ok ? null : res.error || 'Push registration failed');
+    });
+    syncLocalClosingReminders(ipos, reminderPrefs, watchlistNames).then((count) => {
+      if (!cancelled) setScheduledCount(count);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [isSignedIn, ipos, reminderPrefs, watchlistNames, notifPermission]);
 
   const handleToggleWatchlist = async (ipo: UpcomingIPO) => {
@@ -403,6 +406,7 @@ function MainApp() {
             reminderPrefs={reminderPrefs}
             permissionStatus={notifPermission}
             scheduledCount={scheduledCount}
+            pushSyncError={pushSyncError}
             onUpdateReminderPrefs={handleUpdateReminderPrefs}
             onEnableNotifications={handleEnableNotifications}
           />

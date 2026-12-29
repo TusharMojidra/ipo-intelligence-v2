@@ -13,8 +13,11 @@ jobs:
         run: |
           curl -fsS --max-time 75 https://ipo-intelligence-terminal.onrender.com/api/health
       - name: Dispatch scheduled IPO push alerts (when configured)
-        if: ${{ secrets.INTERNAL_CRON_SECRET != '' }}
         env:
           CRON_SECRET: ${{ secrets.INTERNAL_CRON_SECRET }}
         run: |
-          curl -fsS -X POST --max-time 60 -H "X-Cron-Secret: $CRON_SECRET" https://ipo-intelligence-terminal.onrender.com/api/internal/dispatch-alerts
+          if [ -n "$CRON_SECRET" ]; then
+            curl -fsS -X POST --max-time 60 -H "X-Cron-Secret: $CRON_SECRET" https://ipo-intelligence-terminal.onrender.com/api/internal/dispatch-alerts
+          else
+            echo "Skipping dispatch-alerts: INTERNAL_CRON_SECRET secret is not configured."
+          fi

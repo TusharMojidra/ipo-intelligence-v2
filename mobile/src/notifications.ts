@@ -134,21 +134,29 @@ export async function requestNotificationPermission(): Promise<NotificationPermi
   }
 }
 
-export async function syncPushTokenWithBackend(prefs: ReminderPrefs): Promise<void> {
-  if (Platform.OS === 'web' || !Device.isDevice) return;
+export interface PushSyncResult {
+  ok: boolean;
+  error?: string;
+}
+
+export async function syncPushTokenWithBackend(prefs: ReminderPrefs): Promise<PushSyncResult> {
+  if (Platform.OS === 'web' || !Device.isDevice) return { ok: true };
   try {
     const status = await getNotificationPermissionStatus();
-    if (status !== 'granted') return;
+    if (status !== 'granted') return { ok: false, error: 'Notification permission not granted' };
     const projectId =
       Constants.expoConfig?.extra?.eas?.projectId ?? Constants.easConfig?.projectId;
     const res = await Notifications.getExpoPushTokenAsync(projectId ? { projectId } : undefined);
     const token = res?.data;
-    if (!token) return;
+    if (!token) return { ok: false, error: 'Empty Expo push token returned' };
     await writeStore(TOKEN_KEY, token);
     const plat = Platform.OS === 'ios' ? 'ios' : 'android';
     await api.savePushDevice(token, plat, prefs);
-  } catch {
-    // Expected in Expo Go without FCM or offline dev; local reminders still run cleanly
+    return { ok: true };
+  } catch (err: any) {
+    const msg = err?.message || 'Push registration failed';
+    console.warn('[notifications] syncPushTokenWithBackend:', msg);
+    return { ok: false, error: msg };
   }
 }
 
@@ -187,59 +195,68 @@ export function parseIpoCloseDate(dateStr?: string): Date | null {
   return Number.isNaN(dt.getTime()) ? null : dt;
 }
 
-export async function syncLocalClosingReminders(
+// Serialize local closing syncs so overlapping state updates never schedule duplicate alarms.
+let closingSyncChain: Promise<number> = Promise.resolve(0);
+
+export function syncLocalClosingReminders(
   ipos: UpcomingIPO[],
   prefs: ReminderPrefs,
   watchlistNames: Set<string>
 ): Promise<number> {
-  if (Platform.OS === 'web') return 0;
-  try {
-    const existing = await Notifications.getAllScheduledNotificationsAsync();
-    for (const item of existing) {
-      if (item.content?.data?.kind === 'closing_reminder') {
-        await Notifications.cancelScheduledNotificationAsync(item.identifier).catch(() => {});
+  if (Platform.OS === 'web') return Promise.resolve(0);
+  const run = async (): Promise<number> => {
+    try {
+      const existing = await Notifications.getAllScheduledNotificationsAsync();
+      for (const item of existing) {
+        if (item.content?.data?.kind === 'closing_reminder') {
+          await Notifications.cancelScheduledNotificationAsync(item.identifier).catch(() => {});
+        }
       }
+
+      const perm = await getNotificationPermissionStatus();
+      if (perm !== 'granted' || !prefs.notifyClosing) return 0;
+
+      const now = Date.now();
+      let scheduled = 0;
+      for (const ipo of ipos) {
+        const st = (ipo.status || '').toLowerCase();
+        if (!st.includes('open') && !st.includes('upcoming')) continue;
+        if (prefs.scope === 'mainboard' && ipo.category.toLowerCase().includes('sme')) continue;
+        if (prefs.scope === 'watchlist' && !watchlistNames.has(ipo.company_name)) continue;
+
+        const closeDt = parseIpoCloseDate(ipo.close_date);
+        if (!closeDt) continue;
+        const fireAt = new Date(
+          closeDt.getFullYear(),
+          closeDt.getMonth(),
+          closeDt.getDate(),
+          prefs.closingHour,
+          0,
+          0
+        );
+        if (fireAt.getTime() <= now + 60_000) continue;
+
+        await Notifications.scheduleNotificationAsync({
+          content: {
+            title: `Last Day: ${ipo.company_name}`,
+            body: `${ipo.category} • Closes today (${ipo.close_date}). Check demand & safety before 5 PM.`,
+            sound: 'default',
+            data: { kind: 'closing_reminder', company_name: ipo.company_name },
+          },
+          trigger: {
+            type: Notifications.SchedulableTriggerInputTypes.DATE,
+            date: fireAt,
+            ...(Platform.OS === 'android' ? { channelId: 'ipo-alerts' } : {}),
+          },
+        });
+        scheduled += 1;
+      }
+      return scheduled;
+    } catch (err: any) {
+      console.warn('[notifications] syncLocalClosingReminders:', err?.message || err);
+      return 0;
     }
-
-    const perm = await getNotificationPermissionStatus();
-    if (perm !== 'granted' || !prefs.notifyClosing) return 0;
-
-    const now = Date.now();
-    let scheduled = 0;
-    for (const ipo of ipos) {
-      const st = (ipo.status || '').toLowerCase();
-      if (!st.includes('open') && !st.includes('upcoming')) continue;
-      if (prefs.scope === 'mainboard' && ipo.category.toLowerCase().includes('sme')) continue;
-      if (prefs.scope === 'watchlist' && !watchlistNames.has(ipo.company_name)) continue;
-
-      const closeDt = parseIpoCloseDate(ipo.close_date);
-      if (!closeDt) continue;
-      const fireAt = new Date(
-        closeDt.getFullYear(),
-        closeDt.getMonth(),
-        closeDt.getDate(),
-        prefs.closingHour,
-        0,
-        0
-      );
-      if (fireAt.getTime() <= now + 60_000) continue;
-
-      await Notifications.scheduleNotificationAsync({
-        content: {
-          title: `Last Day: ${ipo.company_name}`,
-          body: `${ipo.category} • Closes today (${ipo.close_date}). Check demand & safety before 5 PM.`,
-          sound: 'default',
-          data: { kind: 'closing_reminder', company_name: ipo.company_name },
-        },
-        trigger: {
-          type: Notifications.SchedulableTriggerInputTypes.DATE,
-          date: fireAt,
-        },
-      });
-      scheduled += 1;
-    }
-    return scheduled;
-  } catch {
-    return 0;
-  }
+  };
+  closingSyncChain = closingSyncChain.then(run, run);
+  return closingSyncChain;
 }

@@ -33,6 +33,7 @@ interface Props {
   reminderPrefs: ReminderPrefs;
   permissionStatus: NotificationPermissionState;
   scheduledCount: number;
+  pushSyncError?: string | null;
   onUpdateReminderPrefs: (next: ReminderPrefs) => void;
   onEnableNotifications: () => Promise<void>;
 }
@@ -83,6 +84,7 @@ export const MoreScreen: React.FC<Props> = ({
   reminderPrefs,
   permissionStatus,
   scheduledCount,
+  pushSyncError,
   onUpdateReminderPrefs,
   onEnableNotifications,
 }) => {
@@ -369,6 +371,11 @@ export const MoreScreen: React.FC<Props> = ({
               </Text>
             ) : null}
           </View>
+        ) : null}
+        {pushSyncError ? (
+          <Text style={{ color: colors.negative, fontSize: 11, fontWeight: '600' }}>
+            Remote push sync issue: {pushSyncError}
+          </Text>
         ) : null}
       </View>
 
