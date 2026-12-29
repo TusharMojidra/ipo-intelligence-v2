@@ -42,6 +42,9 @@ export const ExportDossierModal: React.FC<ExportDossierModalProps> = ({
   safetyScore,
   safetyRating,
 }) => {
+  const escHtml = (val: string) =>
+    val.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
   const [copied, setCopied] = useState(false);
 
   if (!isOpen) return null;
@@ -131,7 +134,7 @@ Date: ${currentDate} | Terminal Version: 2.0 (Offline Quant Engine)
       <html lang="en">
       <head>
         <meta charset="UTF-8">
-        <title>IPO Intelligence Report - ${companyName}</title>
+        <title>IPO Intelligence Report - ${escHtml(companyName)}</title>
         <style>
           @page {
             size: A4 portrait;
@@ -353,7 +356,7 @@ Date: ${currentDate} | Terminal Version: 2.0 (Offline Quant Engine)
         <div class="header">
           <div class="title-area">
             <div class="badge">Institutional IPO Decision Report</div>
-            <h1>${companyName}</h1>
+            <h1>${escHtml(companyName)}</h1>
             <div class="meta">
               Issue Size: <strong>₹${issueSize.toLocaleString()} Cr</strong> &nbsp;|&nbsp;
               Offer Price: <strong>₹${offerPrice}</strong> &nbsp;|&nbsp;
@@ -380,7 +383,7 @@ Date: ${currentDate} | Terminal Version: 2.0 (Offline Quant Engine)
           <div class="kpi-card">
             <div class="label">Safety Score</div>
             <div class="val val-blue">${safetyScore} / 4.0</div>
-            <div class="desc">${safetyRating}</div>
+            <div class="desc">${escHtml(safetyRating)}</div>
           </div>
           <div class="kpi-card">
             <div class="label">Expected Debut Price</div>

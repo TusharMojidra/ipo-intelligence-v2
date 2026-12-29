@@ -1,4 +1,8 @@
+import time
+from types import SimpleNamespace
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -7,15 +11,12 @@ from sqlalchemy.pool import StaticPool
 from api import app, initialize_models, STATE
 from backend.db import Base, get_db
 from backend.models import User
+import backend.security as sec_mod
 
-# Isolated test DB with StaticPool to keep in-memory SQLite persistent across threads/sessions
 TEST_DB_URL = "sqlite:///:memory:"
-engine = create_engine(
-    TEST_DB_URL,
-    connect_args={"check_same_thread": False},
-    poolclass=StaticPool
-)
+engine = create_engine(TEST_DB_URL, connect_args={"check_same_thread": False}, poolclass=StaticPool)
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
 
 def override_get_db():
     db = TestingSessionLocal()
@@ -23,6 +24,7 @@ def override_get_db():
         yield db
     finally:
         db.close()
+
 
 @pytest.fixture(scope="module", autouse=True)
 def setup_test_suite():
@@ -34,199 +36,123 @@ def setup_test_suite():
     Base.metadata.drop_all(bind=engine)
     app.dependency_overrides.pop(get_db, None)
 
+
+@pytest.fixture
+def clerk_signer(monkeypatch):
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pub = priv.public_key()
+    issuer = "https://measured-magpie-58.clerk.accounts.dev"
+    monkeypatch.setenv("CLERK_ISSUER", issuer)
+    monkeypatch.setattr(
+        sec_mod,
+        "_get_clerk_jwk_client",
+        lambda _url: SimpleNamespace(get_signing_key_from_jwt=lambda _tok: SimpleNamespace(key=pub)),
+    )
+
+    def _mint(sub: str, email: str = None, verified: bool = True, name: str = None):
+        claims = {"sub": sub, "iss": issuer, "exp": int(time.time()) + 600}
+        if email is not None:
+            claims["email"] = email
+            claims["email_verified"] = verified
+        if name is not None:
+            claims["name"] = name
+        return jwt.encode(claims, priv, algorithm="RS256", headers={"kid": "clerk-test-kid"})
+
+    return _mint
+
+
 @pytest.fixture
 def client():
     return TestClient(app)
 
-def test_user_registration_and_login_flow(client):
-    email = "trader_test@terminal.ai"
-    password = "SuperSecurePassword123!"
 
-    # 1. Register
-    reg_res = client.post("/api/auth/register", json={
-        "email": email,
-        "password": password,
-        "full_name": "Pro Trader"
-    })
-    assert reg_res.status_code == 201
-    reg_data = reg_res.json()
-    assert "access_token" in reg_data
-    assert reg_data["user"]["email"] == email
-    assert reg_data["user"]["full_name"] == "Pro Trader"
+def test_clerk_me_and_account_linking(client, clerk_signer):
+    # Anonymous returns null cleanly
+    assert client.get("/api/auth/me").status_code == 200
+    assert client.get("/api/auth/me").json() is None
 
-    token = reg_data["access_token"]
-    headers = {"Authorization": f"Bearer {token}"}
+    # Authenticated Clerk user is auto-provisioned into DB
+    tok1 = clerk_signer("user_clerk_alpha", email="alpha@investor.in", verified=True, name="Alpha User")
+    me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {tok1}"})
+    assert me.status_code == 200
+    assert me.json()["email"] == "alpha@investor.in"
+    assert me.json()["auth_provider"] == "clerk"
+    assert me.json()["is_verified"] is True
 
-    # 2. Duplicate registration should fail
-    dup_res = client.post("/api/auth/register", json={
-        "email": email,
-        "password": password,
-        "full_name": "Pro Trader"
-    })
-    assert dup_res.status_code == 400
+    # Different Clerk ID with already-linked verified email is blocked (409 conflict)
+    tok_conflict = clerk_signer("user_clerk_hijack", email="alpha@investor.in", verified=True)
+    assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {tok_conflict}"}).status_code == 409
 
-    # 3. Login with wrong password
-    bad_login = client.post("/api/auth/login", json={
-        "email": email,
-        "password": "WrongPassword999"
-    })
-    assert bad_login.status_code == 401
-
-    # 4. Login with correct password
-    good_login = client.post("/api/auth/login", json={
-        "email": email,
-        "password": password
-    })
-    assert good_login.status_code == 200
-    assert "access_token" in good_login.json()
-
-    # 5. Access /api/auth/me
-    me_res = client.get("/api/auth/me", headers=headers)
-    assert me_res.status_code == 200
-    assert me_res.json()["email"] == email
-
-    # 6. Access /api/auth/me without token -> 200 with null payload (prevents console 401 errors for guests)
-    client.cookies.clear()
-    anon_res = client.get("/api/auth/me")
-    assert anon_res.status_code == 200
-    assert anon_res.json() is None
-
-def test_user_watchlist_flow(client):
-    email = "watchuser@terminal.ai"
-    password = "Password12345!"
-    reg = client.post("/api/auth/register", json={"email": email, "password": password})
-    assert reg.status_code == 201
-    token = reg.json()["access_token"]
-    headers = {"Authorization": f"Bearer {token}"}
-
-    # 1. Unverified user should receive 403 Forbidden
-    unverified_res = client.post("/api/user/watchlist", headers=headers, json={
-        "company_name": "Bajaj Housing Finance",
-        "symbol": "BAJAJHFL"
-    })
-    assert unverified_res.status_code == 403
-    assert "Email verification required" in unverified_res.json()["detail"]
-
-    # 2. Verify user in database
+    # Disabled user is blocked with 403
     db = TestingSessionLocal()
-    user = db.query(User).filter(User.email == email).first()
-    assert user is not None
-    user.is_verified = True
+    u = db.query(User).filter(User.clerk_id == "user_clerk_alpha").first()
+    u.is_active = False
     db.commit()
     db.close()
+    assert client.get("/api/user/watchlist", headers={"Authorization": f"Bearer {tok1}"}).status_code == 403
 
-    # 3. Verified user successfully adds to watchlist
-    add_res = client.post("/api/user/watchlist", headers=headers, json={
-        "company_name": "Bajaj Housing Finance",
-        "symbol": "BAJAJHFL"
-    })
+
+def test_user_watchlist_and_simulation_vault(client, clerk_signer):
+    tok = clerk_signer("user_clerk_vault", email="vault@investor.in", verified=True, name="Vault User")
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    # Unauthenticated blocked
+    assert client.get("/api/user/watchlist").status_code == 401
+
+    # Add & list watchlist
+    add_res = client.post(
+        "/api/user/watchlist",
+        json={"company_name": "Bajaj Housing Finance", "symbol": "BAJAJHFL"},
+        headers=headers,
+    )
     assert add_res.status_code == 201
-    assert add_res.json()["company_name"] == "Bajaj Housing Finance"
+    wl = client.get("/api/user/watchlist", headers=headers).json()
+    assert len(wl) == 1 and wl[0]["company_name"] == "Bajaj Housing Finance"
 
-    # Get watchlist
-    list_res = client.get("/api/user/watchlist", headers=headers)
-    assert list_res.status_code == 200
-    items = list_res.json()
-    assert len(items) == 1
-    assert items[0]["company_name"] == "Bajaj Housing Finance"
+    # Save & delete simulation
+    sim_res = client.post(
+        "/api/user/simulations",
+        json={"title": "Test Sim", "inputs": {"issue_size": 1000}, "results": {"expected_gain": 25.0}},
+        headers=headers,
+    )
+    assert sim_res.status_code == 201
+    sim_id = sim_res.json()["id"]
 
-    # Delete from watchlist
-    del_res = client.delete("/api/user/watchlist/Bajaj%20Housing%20Finance", headers=headers)
-    assert del_res.status_code == 200
+    del_sim = client.delete(f"/api/user/simulations/{sim_id}", headers=headers)
+    assert del_sim.status_code == 200
+    assert client.get("/api/user/simulations", headers=headers).json() == []
 
-    # Verify empty
-    list_after = client.get("/api/user/watchlist", headers=headers)
-    assert len(list_after.json()) == 0
 
-def test_user_simulation_vault_flow(client):
-    email = "simuser@terminal.ai"
-    password = "Password12345!"
-    reg = client.post("/api/auth/register", json={"email": email, "password": password})
-    assert reg.status_code == 201
-    token = reg.json()["access_token"]
-    headers = {"Authorization": f"Bearer {token}"}
+def test_delete_account_cascades_and_calls_clerk_when_configured(client, clerk_signer, monkeypatch):
+    called = {}
 
-    # 1. Unverified user should receive 403 Forbidden
-    unverified_res = client.post("/api/user/simulations", headers=headers, json={
-        "title": "High GMP Tech Unicorn",
-        "inputs": {"gmp": 75.0, "qib": 120.0},
-        "results": {"expected_gain": 58.4, "direction": "Positive"}
-    })
-    assert unverified_res.status_code == 403
+    class DummyResp:
+        status_code = 200
 
-    # 2. Verify user in database
-    db = TestingSessionLocal()
-    user = db.query(User).filter(User.email == email).first()
-    assert user is not None
-    user.is_verified = True
-    db.commit()
-    db.close()
+    class DummyClient:
+        def __init__(self, *a, **kw):
+            pass
 
-    # 3. Verified user successfully saves simulation
-    save_res = client.post("/api/user/simulations", headers=headers, json={
-        "title": "High GMP Tech Unicorn",
-        "inputs": {"gmp": 75.0, "qib": 120.0},
-        "results": {"expected_gain": 58.4, "direction": "Positive"}
-    })
-    assert save_res.status_code == 201
-    sim_id = save_res.json()["id"]
+        def __enter__(self):
+            return self
 
-    # Get saved simulations
-    sims_res = client.get("/api/user/simulations", headers=headers)
-    assert sims_res.status_code == 200
-    sim_list = sims_res.json()
-    assert len(sim_list) == 1
-    assert sim_list[0]["title"] == "High GMP Tech Unicorn"
-    assert sim_list[0]["inputs"]["gmp"] == 75.0
+        def __exit__(self, *a):
+            return False
 
-    # Delete simulation
-    del_res = client.delete(f"/api/user/simulations/{sim_id}", headers=headers)
-    assert del_res.status_code == 200
+        def delete(self, url, headers=None):
+            called["url"] = url
+            called["auth"] = headers.get("Authorization")
+            return DummyResp()
 
-    # Verify empty
-    assert len(client.get("/api/user/simulations", headers=headers).json()) == 0
+    monkeypatch.setenv("CLERK_SECRET_KEY", "sk_test_dummy_secret")
+    monkeypatch.setattr("backend.routers.auth.httpx.Client", DummyClient)
 
-def test_google_authentication_flow(client, monkeypatch):
-    # 1. Invalid or tampered token is rejected with 401
-    bad_res = client.post("/api/auth/google", json={
-        "credential": "invalid_tampered_token",
-        "client_id": "test_client_id"
-    })
-    assert bad_res.status_code == 401
-    assert "Invalid, expired, tampered" in bad_res.json()["detail"]
+    tok = clerk_signer("user_clerk_del_1", email="del@investor.in", verified=True)
+    headers = {"Authorization": f"Bearer {tok}"}
+    assert client.post("/api/user/watchlist", json={"company_name": "Tata Tech"}, headers=headers).status_code == 201
 
-    # 2. Valid token with mocked verification succeeds
-    google_email = "new_investor@gmail.com"
-    mock_claims = {
-        "iss": "accounts.google.com",
-        "aud": "test_client_id",
-        "sub": "google-oauth2-1082348912",
-        "email": google_email,
-        "name": "Arjun Mehta",
-        "picture": "https://lh3.googleusercontent.com/a/mock_avatar",
-        "email_verified": True
-    }
-
-    import backend.routers.auth as auth_mod
-    monkeypatch.setattr(auth_mod, "parse_google_credential", lambda cred, cid=None: mock_claims)
-
-    res1 = client.post("/api/auth/google", json={
-        "credential": "valid_mock_token",
-        "client_id": "test_client_id"
-    })
-    assert res1.status_code == 200
-    data1 = res1.json()
-    assert "access_token" in data1
-    assert data1["user"]["email"] == google_email
-    assert data1["user"]["full_name"] == "Arjun Mehta"
-    assert data1["user"]["auth_provider"] == "google"
-    assert data1["user"]["is_verified"] is True
-
-    # 3. Subsequent Google login seamlessly returns token for existing user
-    res2 = client.post("/api/auth/google", json={
-        "credential": "valid_mock_token",
-        "client_id": "test_client_id"
-    })
-    assert res2.status_code == 200
-    assert res2.json()["user"]["id"] == data1["user"]["id"]
-
+    res = client.delete("/api/auth/me", headers=headers)
+    assert res.status_code == 200
+    assert res.json()["success"] is True
+    assert called["url"] == "https://api.clerk.com/v1/users/user_clerk_del_1"
+    assert called["auth"] == "Bearer sk_test_dummy_secret"

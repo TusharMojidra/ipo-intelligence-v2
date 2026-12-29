@@ -36,6 +36,12 @@ class GoogleAuthRequest(BaseModel):
     client_id: Optional[str] = Field(None, max_length=255)
     user_info: Optional[Dict[str, Any]] = None
 
+
+class AppleAuthRequest(BaseModel):
+    identity_token: str = Field(..., min_length=20, max_length=8192, description="Apple ID Token JWT")
+    full_name: Optional[str] = Field(None, max_length=120)
+    nonce: Optional[str] = Field(None, max_length=255)
+
 class UserResponse(UserBase):
     id: int
     role: str

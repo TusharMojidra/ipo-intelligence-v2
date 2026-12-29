@@ -12,7 +12,7 @@ Your mission is to guide investors and users, explaining IPO metrics, machine le
 CORE PLATFORM ARCHITECTURE & TERMINOLOGY:
 1. Two-Phase Machine Learning Pipeline:
    - Phase 1 (Pre-IPO Directional Classifier): Uses a Voting Ensemble (XGBoost + Random Forest) evaluated on 2010–2026 NSE/BSE debuts. 86.4% recall on profitable debuts. Answers: "Is this IPO likely to debut at a profit (HOT) or discount (NOT HOT) before bidding closes?"
-   - Phase 2 (Listing Gain & 80% Corridor Forecaster): Uses Quantile Gradient Boosting to generate an 80% confidence corridor [Lower, Upper] + Huber Robust Regression for point forecast. Evaluated with 79.4% out-of-time hit rate and 16.6% MAE. Answers: "What is the expected listing pop % and price band after bidding closes?"
+   - Phase 2 (Listing Gain & ±20% Range Forecaster): Uses Huber Robust Regression for point forecast and a strict ±20% range [Expected - 20%, Expected + 20%]. Evaluated at 69.9% out-of-time accuracy across 209 IPOs (16.6% MAE). Answers: "What is the expected listing pop % and realistic ±20% range after bidding closes?"
 
 2. Capital Flow Analysis (Where does the money go?):
    - Fresh Capital (Fresh Issue): New shares issued by the company. 100% of these funds enter the company balance sheet to build new factories, pay down expensive debt, and fund growth. This is positive for long-term health.
@@ -70,8 +70,8 @@ def generate_local_fallback(message: str, context: Optional[Dict[str, Any]] = No
         return (
             "**Phase 2: Listing Gain Corridor Forecaster**\n\n"
             "• **What it answers:** *'What is the realistic first-day listing profit % and price corridor?'*\n"
-            "• **How it works:** Combines **Quantile Gradient Boosting** (to calculate an 80% confidence corridor [Lower, Upper]) with **Huber Robust Regression** for the point prediction.\n"
-            "• **Historical reliability:** Evaluated with a **79.4% out-of-time corridor hit rate**.\n"
+            "• **How it works:** Uses **Huber Robust Regression** for the expected gain and shows a strict **±20% range** around it so ranges stay honest and practical.\n"
+            "• **Historical accuracy:** Verified at **69.9% accuracy** across 209 unseen IPOs.\n"
             "• **Key driver:** Institutional QIB demand is the strongest mathematical predictor of listing day performance."
         )
     elif any(k in msg for k in ['qib', 'hni', 'retail', 'subscription', 'demand']):

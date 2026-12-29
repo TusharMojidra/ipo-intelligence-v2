@@ -1,0 +1,43 @@
+{
+  "expo": {
+    "name": "IPO Predictor",
+    "slug": "ipo-predictor",
+    "scheme": "ipopredictor",
+    "version": "2.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.ipointelligence.predictor",
+      "buildNumber": "1",
+      "usesAppleSignIn": true
+    },
+    "android": {
+      "package": "com.ipointelligence.predictor",
+      "versionCode": 2,
+      "adaptiveIcon": {
+        "backgroundColor": "#0B111B",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-secure-store",
+      "expo-web-browser",
+      "expo-apple-authentication",
+      "@clerk/expo"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "2f4f98f2-12d5-4565-9252-1935d82e50e2"
+      }
+    },
+    "owner": "phantomblade111"
+  }
+}

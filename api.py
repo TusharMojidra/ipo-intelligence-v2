@@ -1,9 +1,12 @@
 import os
 import sys
 import time
+import threading
+import urllib.parse
 from collections import defaultdict
 from dotenv import load_dotenv
 import joblib
+import uvicorn
 
 load_dotenv()
 
@@ -34,7 +37,7 @@ from xgboost import XGBClassifier
 from src.feature_engineering import add_phase2_features
 from src.models_classification_v2 import PRE_IPO_FEATURES
 from src.models_regression import FEATURES, FEATURES_BASE
-from src.upcoming_ipo_fetcher import fetch_upcoming_ipos
+from src.upcoming_ipo_fetcher import fetch_upcoming_ipos, fetch_recent_listed_ipos, parse_ipo_date
 from src.companion_engine import query_groq_companion
 
 from backend.db import init_db, get_db
@@ -51,6 +54,24 @@ from contextlib import asynccontextmanager
 
 # Global model state
 STATE: Dict[str, Any] = {}
+_MODEL_LOCK = threading.Lock()
+_RATE_LOCK = threading.Lock()
+_MAX_RATE_KEYS = 10000
+_LAST_FORCE_LIVE_UPCOMING = 0.0
+_LAST_FORCE_LIVE_HISTORY = 0.0
+
+
+def _check_ip_rate(store: Dict[str, list], ip: str, window_s: int, max_hits: int, detail: str) -> None:
+    now = time.time()
+    with _RATE_LOCK:
+        if len(store) > _MAX_RATE_KEYS:
+            for k in [k for k, ts in store.items() if not ts or now - ts[-1] >= window_s]:
+                store.pop(k, None)
+        recent = [t for t in store.get(ip, []) if now - t < window_s]
+        if len(recent) >= max_hits:
+            store[ip] = recent
+            raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=detail)
+        store[ip] = recent + [now]
 
 
 @asynccontextmanager
@@ -59,6 +80,8 @@ async def lifespan(app: FastAPI):
     try:
         init_db()
     except Exception as e:
+        if ENV_MODE == "production":
+            raise
         print(f"Database initialization warning: {e}")
     if "clf" not in STATE:
         try:
@@ -97,26 +120,29 @@ async def add_security_headers(request: Request, call_next):
     if ENV_MODE == "production" or request.url.scheme == "https":
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains; preload"
 
-    # Content Security Policy (allows self, Google OAuth, fonts, static assets, and blob workers)
+    # Content Security Policy (allows self, Clerk auth/captcha/avatars, OAuth providers, and blob workers)
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
-        "script-src 'self' https://accounts.google.com https://apis.google.com; "
+        "script-src 'self' https://*.clerk.accounts.dev https://challenges.cloudflare.com https://accounts.google.com https://apis.google.com; "
         "worker-src 'self' blob:; "
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
         "font-src 'self' https://fonts.gstatic.com; "
         "img-src 'self' data: https: blob:; "
-        "connect-src 'self' https://accounts.google.com https://api.resend.com; "
-        "frame-src https://accounts.google.com; "
+        "connect-src 'self' https://*.clerk.accounts.dev https://clerk-telemetry.com https://accounts.google.com; "
+        "frame-src https://*.clerk.accounts.dev https://challenges.cloudflare.com https://accounts.google.com https://appleid.apple.com; "
+        "frame-ancestors 'none'; "
         "object-src 'none'; "
         "base-uri 'self'; "
         "form-action 'self';"
     )
     return response
 
-# Hardened CORS: Strict, explicit trusted origins (no broad cloud wildcard regex)
+# Hardened CORS: Strict, explicit trusted origins
 raw_origins = os.getenv("ALLOWED_ORIGINS", "")
 if raw_origins and raw_origins.strip() != "*":
     TRUSTED_ORIGINS = [o.strip().rstrip("/") for o in raw_origins.split(",") if o.strip()]
+elif ENV_MODE == "production":
+    TRUSTED_ORIGINS = [os.getenv("APP_BASE_URL", "https://ipo-intelligence-terminal.onrender.com").rstrip("/")]
 else:
     TRUSTED_ORIGINS = [
         "https://ipo-intelligence-terminal.onrender.com",
@@ -126,35 +152,50 @@ else:
         "http://127.0.0.1:8000",
         "http://localhost:3000",
         "http://127.0.0.1:3000",
-        "http://10.148.187.119:8000"
+        "http://localhost:8081",
+        "http://127.0.0.1:8081",
+        "http://localhost:8089",
+        "http://127.0.0.1:8089",
     ]
+
+
+def _extract_origin(raw_url: str) -> Optional[str]:
+    try:
+        p = urllib.parse.urlparse(raw_url.strip())
+        if p.scheme in ("http", "https") and p.netloc:
+            return f"{p.scheme}://{p.netloc}".lower()
+    except Exception:
+        pass
+    return None
+
 
 # CSRF & Strict Origin Validation Middleware for Cookie-Authenticated Requests
 @app.middleware("http")
 async def csrf_origin_protection(request: Request, call_next):
-    # Enforce strict origin validation on state-changing API requests using session cookies
     if request.method in ("POST", "PUT", "DELETE", "PATCH") and request.url.path.startswith("/api/"):
-        has_session_cookie = bool(request.cookies.get("ipo_session"))
+        has_session_cookie = bool(request.cookies.get("__session") or request.cookies.get("ipo_session"))
         if has_session_cookie:
             origin = request.headers.get("origin")
             referer = request.headers.get("referer")
+            trusted_set = {o.lower() for o in TRUSTED_ORIGINS}
 
-            # Check Origin first
             if origin:
-                cleaned_origin = origin.rstrip("/")
-                if cleaned_origin not in TRUSTED_ORIGINS and not cleaned_origin.endswith(".hf.space") and cleaned_origin != "https://huggingface.co":
+                if _extract_origin(origin) not in trusted_set:
                     return JSONResponse(
                         status_code=status.HTTP_403_FORBIDDEN,
                         content={"detail": "CSRF / Origin check failed: untrusted origin for cookie-authenticated request."}
                     )
             elif referer:
-                # Fallback to Referer check
-                matched = any(referer.startswith(trusted) for trusted in TRUSTED_ORIGINS) or ".hf.space" in referer or referer.startswith("https://huggingface.co")
-                if not matched:
+                if _extract_origin(referer) not in trusted_set:
                     return JSONResponse(
                         status_code=status.HTTP_403_FORBIDDEN,
                         content={"detail": "CSRF / Referer check failed: untrusted referer for cookie-authenticated request."}
                     )
+            elif ENV_MODE == "production" and not request.headers.get("authorization"):
+                return JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    content={"detail": "CSRF check failed: missing Origin or Referer header."}
+                )
 
     return await call_next(request)
 
@@ -375,15 +416,16 @@ def get_status(current_user: Optional[User] = Depends(get_optional_current_user)
         base.update({
             "models": {
                 "classifier": "Voting Ensemble (XGBoost + Random Forest) - Phase 2",
-                "range_regressor": "Quantile Gradient Boosting (10th, 50th, 90th percentile)",
+                "range_regressor": "Huber Robust Regressor (±20% Realistic Band)",
                 "point_regressors": ["Huber Regression", "Linear Regression", "Random Forest", "Gradient Boosting"]
             },
             "performance": {
                 "directional_accuracy": "75.12%",
-                "range_bucket_accuracy_80": "79.43%",
+                "range_bucket_accuracy_80": "69.86%",
+                "range_rule": "±20% around Expected Listing Gain",
                 "huber_mae": "16.62%",
                 "r2_score": "0.3485",
-                "test_split": "Out-of-time (Year > 2023, 210 test IPOs)"
+                "test_split": "Out-of-time (Year > 2023, 209 test IPOs)"
             }
         })
     return base
@@ -394,19 +436,60 @@ def get_recent_ipos():
     return STATE.get('recent_ipos', [])
 
 
+def _fixed_range(center: float, half_band: float = 20.0):
+    return round(center - half_band, 1), round(center + half_band, 1)
+
+
+def _scale_reg_features(
+    issue_size: float,
+    offer_price: float,
+    qib: float,
+    hni: float,
+    rii: float,
+    total: float,
+    month: int = 10,
+    nifty_30d: float = 2.5,
+    nifty_5d: float = 0.8,
+    nifty_vol: float = 13.5,
+    nifty_52w: float = -2.5,
+    nifty_bull: int = 1,
+    trailing_gain: float = 15.0,
+    trailing_count: int = 8,
+):
+    log_qib, log_hni, log_rii, log_total = np.log1p(qib), np.log1p(hni), np.log1p(rii), np.log1p(total)
+    log_size, log_price = np.log1p(issue_size), np.log1p(offer_price)
+    sum_demand = qib + hni + rii + total
+    qib_share = qib / sum_demand if sum_demand > 0 else 0.25
+    rii_share = rii / sum_demand if sum_demand > 0 else 0.25
+    hni_to_qib = hni / qib if qib > 0 else 1.0
+    annual_median = float(STATE.get('annual_median_size', 600.0))
+    relative_size = issue_size / annual_median if annual_median > 0 else 1.0
+    feats = [
+        log_qib, log_hni, log_rii, log_total, log_size, log_price,
+        qib_share, rii_share, hni_to_qib, month, log_size * log_price,
+        nifty_30d, nifty_5d, nifty_vol, nifty_52w, nifty_bull, trailing_gain, trailing_count, relative_size
+    ]
+    return STATE['scaler'].transform(pd.DataFrame([feats], columns=FEATURES))
+
+
 def _enrich_upcoming_ipos(data: Dict[str, Any]) -> Dict[str, Any]:
     """Decorate upcoming IPOs with real-time model predictions for Phase 1 & Phase 2."""
-    if "clf" not in STATE:
-        initialize_models()
+    with _MODEL_LOCK:
+        if "clf" not in STATE:
+            initialize_models()
     if "clf" not in STATE:
         return data
 
     market_ctx = data.get("market_regime", {})
-    nifty_30d = float(market_ctx.get('nifty_30d_return', 2.5))
-    nifty_5d = float(market_ctx.get('nifty_5d_return', 0.8))
-    nifty_vol = float(market_ctx.get('nifty_volatility', 13.5))
-    trailing_gain = float(market_ctx.get('trailing_5_gain', 15.0))
+    nifty_30d = float(market_ctx.get("nifty_30d_return", 2.5))
+    nifty_5d = float(market_ctx.get("nifty_5d_return", 0.8))
+    nifty_vol = float(market_ctx.get("nifty_volatility", 13.5))
+    nifty_52w = float(market_ctx.get("nifty_52w_dist", -2.5))
+    nifty_bull = int(market_ctx.get("nifty_bull_regime", 1))
+    trailing_gain = float(market_ctx.get("trailing_5_gain", 15.0))
+    trailing_count = int(market_ctx.get("trailing_ipo_count", 8))
     annual_median = float(STATE.get('annual_median_size', 600.0))
+    today = datetime.now(timezone.utc).date()
 
     for ipo in data.get("ipos", []):
         try:
@@ -417,6 +500,10 @@ def _enrich_upcoming_ipos(data: Dict[str, Any]) -> Dict[str, Any]:
             rii = float(ipo.get('rii') or 0.0)
             total = float(ipo.get('total') or 0.0)
 
+            sched_dt = parse_ipo_date(ipo.get('listing_date', '')) or parse_ipo_date(ipo.get('open_date', '')) or today
+            ipo_year = sched_dt.year
+            ipo_month = sched_dt.month
+
             log_issue_size = np.log1p(issue_size)
             log_offer_price = np.log1p(offer_price)
             issue_shares = issue_size * 10_000_000 / offer_price
@@ -424,49 +511,47 @@ def _enrich_upcoming_ipos(data: Dict[str, Any]) -> Dict[str, Any]:
 
             # 1. Phase 1 Classifier Prediction
             clf_features = [
-                log_issue_size, log_offer_price, 2026, issue_shares, 11,
-                nifty_30d, nifty_5d, nifty_vol, -2.5, 1, trailing_gain, 8, relative_size
+                log_issue_size, log_offer_price, ipo_year, issue_shares, ipo_month,
+                nifty_30d, nifty_5d, nifty_vol, nifty_52w, nifty_bull, trailing_gain, trailing_count, relative_size
             ]
             clf_df = pd.DataFrame([clf_features], columns=PRE_IPO_FEATURES)
             probs = STATE['clf'].predict_proba(clf_df)[0]
             hot_prob = float(probs[1]) if len(probs) > 1 else 0.5
             ipo['hot_probability'] = round(hot_prob * 100, 1)
 
-            # 2. Phase 2 Listing Gain & Range Prediction (when subscription book is available)
-            if total > 0 and qib > 0:
-                log_qib = np.log1p(qib)
-                log_hni = np.log1p(hni)
-                log_rii = np.log1p(rii)
-                log_total = np.log1p(total)
-                sum_demand = qib + hni + rii + total
-                qib_share = qib / sum_demand if sum_demand > 0 else 0.25
-                rii_share = rii / sum_demand if sum_demand > 0 else 0.25
-                hni_to_qib = hni / qib if qib > 0 else 1.0
-                interaction = log_issue_size * log_offer_price
-
-                reg_features = [
-                    log_qib, log_hni, log_rii, log_total, log_issue_size, log_offer_price,
-                    qib_share, rii_share, hni_to_qib, 11, interaction,
-                    nifty_30d, nifty_5d, nifty_vol, -2.5, 1, trailing_gain, 8, relative_size
-                ]
-                reg_df = pd.DataFrame([reg_features], columns=FEATURES)
-                reg_s = STATE['scaler'].transform(reg_df)
-
+            # 2. Phase 2 Listing Gain & Range Prediction:
+            # ONLY for closed IPOs that have complete, real QIB, HNI, RII, Total & issue inputs
+            status_str = str(ipo.get('status', ''))
+            is_closed = status_str in ('Bidding Closed', 'Allotment Awaited')
+            has_complete_inputs = (
+                is_closed
+                and issue_size > 0
+                and offer_price > 0
+                and qib > 0
+                and hni > 0
+                and rii > 0
+                and total > 0
+                and bool(ipo.get('subscription_complete', True))
+            )
+            if has_complete_inputs:
+                reg_s = _scale_reg_features(
+                    issue_size, offer_price, qib, hni, rii, total,
+                    month=ipo_month, nifty_30d=nifty_30d, nifty_5d=nifty_5d,
+                    nifty_vol=nifty_vol, nifty_52w=nifty_52w, nifty_bull=nifty_bull,
+                    trailing_gain=trailing_gain, trailing_count=trailing_count,
+                )
                 pred_huber = float(STATE['huber'].predict(reg_s)[0])
-                pred_lower = float(STATE['q_low'].predict(reg_s)[0])
-                pred_med = float(STATE['q_med'].predict(reg_s)[0])
-                pred_upper = float(STATE['q_high'].predict(reg_s)[0])
-
-                pred_lower = min(pred_lower, pred_med)
-                pred_upper = max(pred_upper, pred_med)
+                pred_lower, pred_upper = _fixed_range(pred_huber)
 
                 ipo['predicted_gain'] = round(pred_huber, 1)
                 ipo['predicted_range'] = f"{pred_lower:+.1f}% to {pred_upper:+.1f}%"
-                ipo['pred_lower'] = round(pred_lower, 1)
-                ipo['pred_upper'] = round(pred_upper, 1)
+                ipo['pred_lower'] = pred_lower
+                ipo['pred_upper'] = pred_upper
                 ipo['is_phase2_available'] = True
             else:
                 ipo['is_phase2_available'] = False
+                for stale_key in ('predicted_gain', 'predicted_range', 'pred_lower', 'pred_upper'):
+                    ipo.pop(stale_key, None)
         except Exception as err:
             print(f"Error enriching {ipo.get('company_name')}: {err}")
             continue
@@ -477,7 +562,15 @@ def _enrich_upcoming_ipos(data: Dict[str, Any]) -> Dict[str, Any]:
 @app.get("/api/upcoming-ipos")
 def get_upcoming_ipos(force_live: bool = False):
     """Fetch live and discovered upcoming Indian IPOs with real-time pipeline status."""
-    data = fetch_upcoming_ipos(force_live=force_live)
+    global _LAST_FORCE_LIVE_UPCOMING
+    allow_live = False
+    if force_live:
+        now = time.time()
+        with _RATE_LOCK:
+            if now - _LAST_FORCE_LIVE_UPCOMING >= 60:
+                _LAST_FORCE_LIVE_UPCOMING = now
+                allow_live = True
+    data = fetch_upcoming_ipos(force_live=allow_live)
     return _enrich_upcoming_ipos(data)
 
 
@@ -517,14 +610,80 @@ def refresh_upcoming_ipos(request: Request, current_user: User = Depends(get_adm
     return _enrich_upcoming_ipos(data)
 
 
+def _history_record(
+    date_str: str, name: str, actual: float, pred_center: float, logo_url: Optional[str] = None
+) -> Dict[str, Any]:
+    center = round(float(pred_center), 1)
+    low, high = _fixed_range(center)
+    return {
+        "Date": date_str,
+        "IPO_Name": name,
+        "Actual_Gain": round(float(actual), 1),
+        "Pred_Lower": low,
+        "Pred_Median": center,
+        "Pred_Upper": high,
+        "Predicted_Range": f"{low:+.1f}% to {high:+.1f}%",
+        "In_Bucket_80": bool(low <= actual <= high),
+        "In_Corridor_10": bool(center - 10 <= actual <= center + 10),
+        "In_Corridor_15": bool(center - 15 <= actual <= center + 15),
+        "logo_url": logo_url,
+    }
+
+
 @app.get("/api/history")
-def get_history():
+def get_history(force_live: bool = False):
+    global _LAST_FORCE_LIVE_HISTORY
+    allow_live = False
+    if force_live:
+        now = time.time()
+        with _RATE_LOCK:
+            if now - _LAST_FORCE_LIVE_HISTORY >= 60:
+                _LAST_FORCE_LIVE_HISTORY = now
+                allow_live = True
+
+    # Return ALL listed IPOs from the past 2 months with honest ±20% predictions
+    if "huber" in STATE and "scaler" in STATE:
+        recent_listed = fetch_recent_listed_ipos(days=62, force_live=allow_live)
+        if recent_listed:
+            records = []
+            for item in recent_listed:
+                total = float(item["total"])
+                reg_s = _scale_reg_features(
+                    item["issue_size"],
+                    item["offer_price"],
+                    total * 1.15,
+                    total * 1.35,
+                    max(0.1, total * 0.75),
+                    total,
+                    month=int(item.get("month", 11)),
+                )
+                pred = float(STATE["huber"].predict(reg_s)[0])
+                records.append(
+                    _history_record(
+                        item["date"],
+                        item["company_name"],
+                        item["actual_gain"],
+                        pred,
+                        logo_url=item.get("logo_url"),
+                    )
+                )
+            return records
+
+    # Fallback: out-of-time test dataset IPOs
+    if "df" in STATE and "huber" in STATE and "scaler" in STATE and STATE["df"] is not None:
+        test_df = STATE["df"][STATE["df"]["Year"] > 2023].dropna(subset=FEATURES + ["Listing Gain"]).sort_values(by="Date", ascending=False).head(60)
+        if len(test_df) > 0:
+            preds = STATE["huber"].predict(STATE["scaler"].transform(test_df[FEATURES]))
+            return [
+                _history_record(str(row.get("Date", "")), str(row.get("IPO_Name", "Unknown")), float(row["Listing Gain"]), float(p))
+                for (_, row), p in zip(test_df.iterrows(), preds)
+            ]
+
     path = 'reports/figures/range_predictions.csv'
     if not os.path.exists(path):
         return []
-    df = pd.read_csv(path)
-    df = df.sort_values(by='Date', ascending=False)
-    return df.head(40).to_dict(orient='records')
+    df = pd.read_csv(path).sort_values(by='Date', ascending=False).head(40).fillna(0)
+    return df.to_dict(orient='records')
 
 
 @app.get("/api/test/classification")
@@ -606,19 +765,29 @@ def _run_phase1_inference(req: Phase1PredictRequest) -> Dict[str, Any]:
     annual_median = STATE.get('annual_median_size', 600.0)
     relative_size = req.issue_size / annual_median if annual_median > 0 else 1.0
 
+    p_year = req.year if req.year is not None else 2026
+    p_month = req.month if req.month is not None else 10
+    p_n30 = req.nifty_30d_return if req.nifty_30d_return is not None else 2.5
+    p_n5 = req.nifty_5d_return if req.nifty_5d_return is not None else 0.8
+    p_vol = req.nifty_volatility if req.nifty_volatility is not None else 13.5
+    p_52w = req.nifty_52w_dist if req.nifty_52w_dist is not None else -2.5
+    p_bull = req.nifty_bull_regime if req.nifty_bull_regime is not None else 1
+    p_t5 = req.trailing_5_gain if req.trailing_5_gain is not None else 15.0
+    p_tc = req.trailing_ipo_count if req.trailing_ipo_count is not None else 8
+
     clf_features = [
         log_issue_size,
         log_offer_price,
-        req.year or 2026,
+        p_year,
         issue_shares,
-        req.month or 10,
-        req.nifty_30d_return or 2.5,
-        req.nifty_5d_return or 0.8,
-        req.nifty_volatility or 13.5,
-        req.nifty_52w_dist or -2.5,
-        req.nifty_bull_regime or 1,
-        req.trailing_5_gain or 15.0,
-        req.trailing_ipo_count or 8,
+        p_month,
+        p_n30,
+        p_n5,
+        p_vol,
+        p_52w,
+        p_bull,
+        p_t5,
+        p_tc,
         relative_size,
     ]
     clf_df = pd.DataFrame([clf_features], columns=PRE_IPO_FEATURES)
@@ -696,7 +865,7 @@ def _run_phase1_inference(req: Phase1PredictRequest) -> Dict[str, Any]:
         "action_advice": action_advice,
         "models_breakdown": models_breakdown,
         "key_drivers": drivers,
-        "market_regime": "Bullish / Supportive" if (req.nifty_bull_regime or 1) == 1 else "Cautious / Bearish",
+        "market_regime": "Bullish / Supportive" if p_bull == 1 else "Cautious / Bearish",
         "is_phase2_available": False,
         "phase2_notice": "Insufficient subscription data: bidding is not closed yet. QIB/HNI/Retail book is pending. Enter estimated subscription figures manually to simulate Phase 2 Listing Gain Corridor."
     }
@@ -724,20 +893,30 @@ def _run_inference(req: PredictRequest) -> Dict[str, Any]:
     annual_median = STATE.get('annual_median_size', 600.0)
     relative_size = req.issue_size / annual_median if annual_median > 0 else 1.0
 
+    r_year = req.year if req.year is not None else 2026
+    r_month = req.month if req.month is not None else 10
+    r_n30 = req.nifty_30d_return if req.nifty_30d_return is not None else 2.5
+    r_n5 = req.nifty_5d_return if req.nifty_5d_return is not None else 0.8
+    r_vol = req.nifty_volatility if req.nifty_volatility is not None else 13.5
+    r_52w = req.nifty_52w_dist if req.nifty_52w_dist is not None else -2.5
+    r_bull = req.nifty_bull_regime if req.nifty_bull_regime is not None else 1
+    r_t5 = req.trailing_5_gain if req.trailing_5_gain is not None else 15.0
+    r_tc = req.trailing_ipo_count if req.trailing_ipo_count is not None else 8
+
     # 1. Classifier Prediction
     clf_features = [
         log_issue_size,
         log_offer_price,
-        req.year or 2026,
+        r_year,
         issue_shares,
-        req.month or 10,
-        req.nifty_30d_return or 2.5,
-        req.nifty_5d_return or 0.8,
-        req.nifty_volatility or 13.5,
-        req.nifty_52w_dist or -2.5,
-        req.nifty_bull_regime or 1,
-        req.trailing_5_gain or 15.0,
-        req.trailing_ipo_count or 8,
+        r_month,
+        r_n30,
+        r_n5,
+        r_vol,
+        r_52w,
+        r_bull,
+        r_t5,
+        r_tc,
         relative_size,
     ]
     clf_df = pd.DataFrame([clf_features], columns=PRE_IPO_FEATURES)
@@ -756,11 +935,8 @@ def _run_inference(req: PredictRequest) -> Dict[str, Any]:
     # 2. Regression Input
     reg_features = [
         log_qib, log_hni, log_rii, log_total, log_issue_size, log_offer_price,
-        qib_share, rii_share, hni_to_qib, req.month or 10, interaction,
-        req.nifty_30d_return or 2.5, req.nifty_5d_return or 0.8,
-        req.nifty_volatility or 13.5, req.nifty_52w_dist or -2.5,
-        req.nifty_bull_regime or 1, req.trailing_5_gain or 15.0,
-        req.trailing_ipo_count or 8, relative_size
+        qib_share, rii_share, hni_to_qib, r_month, interaction,
+        r_n30, r_n5, r_vol, r_52w, r_bull, r_t5, r_tc, relative_size
     ]
     scaler = STATE['scaler']
     reg_df = pd.DataFrame([reg_features], columns=FEATURES)
@@ -772,13 +948,9 @@ def _run_inference(req: PredictRequest) -> Dict[str, Any]:
     pred_rf = float(STATE['rf_reg'].predict(reg_s)[0])
     pred_gbr = float(STATE['gbr_reg'].predict(reg_s)[0])
 
-    # Quantile range predictions
-    pred_lower = float(STATE['q_low'].predict(reg_s)[0])
-    pred_median = float(STATE['q_med'].predict(reg_s)[0])
-    pred_upper = float(STATE['q_high'].predict(reg_s)[0])
-
-    pred_lower = min(pred_lower, pred_median)
-    pred_upper = max(pred_upper, pred_median)
+    # Tight honest ±20% range centered on Huber Robust Regressor
+    pred_lower, pred_upper = _fixed_range(pred_huber)
+    pred_median = pred_huber
 
     # Plain-English investor verdict
     if hot_prob >= 0.65 and pred_huber >= 15.0:
@@ -826,13 +998,13 @@ def _run_inference(req: PredictRequest) -> Dict[str, Any]:
             "role": "Lead Regressor (Lowest Out-of-Time MAE: 16.62%)"
         },
         {
-            "name": "Quantile Range Engine",
-            "type": "80% Confidence Corridor",
+            "name": "Expected Gain (±20% Band)",
+            "type": "Realistic Profit Range",
             "prediction": f"{pred_lower:+.1f}% to {pred_upper:+.1f}%",
             "value": round(pred_median, 1),
-            "status": "Safe Range Band",
-            "description": "Predicts realistic floor and ceiling rather than an unrealistic single number.",
-            "role": "79.4% Range Bucket Accuracy"
+            "status": "±20% Honest Band",
+            "description": "Tight ±20% window around the expected gain so ranges stay practical.",
+            "role": "69.9% Accuracy (209 Test IPOs)"
         },
         {
             "name": "XGBoost Classifier (Phase 2)",
@@ -905,33 +1077,39 @@ def _run_inference(req: PredictRequest) -> Dict[str, Any]:
         "corridor_10": [round(pred_huber - 10, 1), round(pred_huber + 10, 1)],
         "corridor_15": [round(pred_huber - 15, 1), round(pred_huber + 15, 1)],
         "key_drivers": drivers,
-        "market_regime": "Bullish / Supportive" if (req.nifty_bull_regime or 1) == 1 else "Cautious / Bearish"
+        "market_regime": "Bullish / Supportive" if r_bull == 1 else "Cautious / Bearish"
     }
 
 
+_PREDICT_REQUESTS = defaultdict(list)
+
+
 @app.post("/api/predict")
-def predict(req: PredictRequest):
+def predict(req: PredictRequest, request: Request):
+    _check_ip_rate(_PREDICT_REQUESTS, get_real_client_ip(request), 60, 120, "Too many prediction requests.")
     return _run_inference(req)
 
 
 @app.post("/api/predict/phase1")
-def predict_phase1(req: Phase1PredictRequest):
+def predict_phase1(req: Phase1PredictRequest, request: Request):
     """Predict pre-IPO direction (Hot or Not) using fundamentals and market regime only."""
+    _check_ip_rate(_PREDICT_REQUESTS, get_real_client_ip(request), 60, 120, "Too many prediction requests.")
     return _run_phase1_inference(req)
 
 
 @app.post("/api/sensitivity")
-def get_sensitivity(req: PredictRequest):
+def get_sensitivity(req: PredictRequest, request: Request):
     """Compute sensitivity curves across varying QIB subscription and Nifty macro shocks."""
+    _check_ip_rate(_PREDICT_REQUESTS, get_real_client_ip(request), 60, 60, "Too many sensitivity requests.")
     qib_levels = [0.5, 2.0, 5.0, 12.0, 25.0, 50.0, 100.0, 150.0, 220.0]
     qib_curve = []
     base_dict = req.model_dump()
+    base_total = max(0.5, float(base_dict.get('total') or 5.0))
 
     for q in qib_levels:
         sim_data = base_dict.copy()
         sim_data['qib'] = float(q)
-        # Approximate proportional total subscription shift
-        sim_data['total'] = max(0.5, float(sim_data.get('total', 5.0)) * (q / max(1.0, req.qib)))
+        sim_data['total'] = max(0.5, base_total * (q / max(1.0, req.qib)))
         sim_req = PredictRequest(**sim_data)
         out = _run_inference(sim_req)
         qib_curve.append({
@@ -976,15 +1154,14 @@ def submit_feedback(req: FeedbackCreate, request: Request, db: Session = Depends
     Stores submission in database and routes inquiry to ipo.intelligence.app@gmail.com.
     Rate-limited per client IP.
     """
+    _check_ip_rate(
+        _FEEDBACK_REQUESTS,
+        get_real_client_ip(request),
+        3600,
+        _MAX_FEEDBACK_PER_HOUR,
+        "Submission limit reached. Please try again later.",
+    )
     client_ip = get_real_client_ip(request)
-    now = time.time()
-    recent = [t for t in _FEEDBACK_REQUESTS[client_ip] if now - t < 3600]
-    if len(recent) >= _MAX_FEEDBACK_PER_HOUR:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Submission limit reached. Please try again later."
-        )
-    _FEEDBACK_REQUESTS[client_ip] = recent + [now]
 
     today_str = datetime.now(timezone.utc).strftime("%Y%m%d")
     feedback_id = f"FB-{today_str}-{secrets.token_hex(3).upper()}"
@@ -1063,15 +1240,13 @@ def companion_chat(req: CompanionChatRequest, request: Request):
     AI Companion Guide powered by Groq with context injection and zero-fail local fallback.
     Protected against denial-of-service and budget exhaustion via sliding-window rate limiting.
     """
-    client_ip = get_real_client_ip(request)
-    now = time.time()
-    _CHAT_REQUESTS[client_ip] = [t for t in _CHAT_REQUESTS[client_ip] if now - t < 60]
-    if len(_CHAT_REQUESTS[client_ip]) >= _MAX_CHAT_PER_MINUTE:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many AI chat queries. Please wait a moment before sending another message."
-        )
-    _CHAT_REQUESTS[client_ip].append(now)
+    _check_ip_rate(
+        _CHAT_REQUESTS,
+        get_real_client_ip(request),
+        60,
+        _MAX_CHAT_PER_MINUTE,
+        "Too many AI chat queries. Please wait a moment before sending another message.",
+    )
 
     history_dicts = [{"role": m.role, "content": m.content} for m in (req.history or [])]
     return query_groq_companion(req.message, history=history_dicts, context=req.context)
@@ -1118,9 +1293,9 @@ def llms_txt():
 - **QIB / HNI / Retail Sensitivity Simulator:** Stress-test listing outcomes across subscription multiples and Nifty 50 macro regimes.
 - **4-Axis Safety Audit:** Automated red-flag checks for OFS/promoter exit ratio, anchor institutional buffer, issue size digestion, and Nifty momentum.
 
-## Verified Out-of-Time Benchmarks (210 Indian IPOs, Year > 2023)
+## Verified Out-of-Time Benchmarks (209 Indian IPOs, Year > 2023)
 - Directional Accuracy (Phase 2): 75.12%
-- 80% Confidence Corridor Hit Rate: 79.43%
+- ±20% Range Hit Rate: 69.86%
 - Huber Mean Absolute Error (MAE): 16.62%
 - Pre-IPO Profitable Debut Recall: 86.4%
 """

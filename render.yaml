@@ -11,12 +11,12 @@ services:
     envVars:
       - key: ENVIRONMENT
         value: production
-      - key: JWT_ALGORITHM
-        value: HS256
-      - key: ACCESS_TOKEN_EXPIRE_MINUTES
-        value: "1440"
-      - key: JWT_SECRET_KEY
-        generateValue: true
+      - key: CLERK_PUBLISHABLE_KEY
+        sync: false
+      - key: CLERK_SECRET_KEY
+        sync: false
+      - key: VITE_CLERK_PUBLISHABLE_KEY
+        sync: false
       - key: DATABASE_URL
         sync: false
       - key: RESEND_API_KEY
@@ -28,12 +28,6 @@ services:
       - key: ALLOWED_ORIGINS
         value: "https://ipo-intelligence-terminal.onrender.com"
       - key: FORWARDED_ALLOW_IPS
-        value: "*"
-      - key: GOOGLE_CLIENT_ID
-        sync: false
-      - key: GOOGLE_CLIENT_SECRET
-        sync: false
-      - key: GOOGLE_REDIRECT_URI
-        value: "https://ipo-intelligence-terminal.onrender.com/api/auth/google/callback"
+        value: "127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
       - key: GROQ_API_KEY
         sync: false

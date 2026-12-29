@@ -17,6 +17,7 @@ env/
 data/*.db
 data/app.db
 data/processed/upcoming_ipos_cache.json
+data/processed/recent_listed_history_cache.json
 
 # Editor backup & temporary files
 *.bak
@@ -30,6 +31,7 @@ Thumbs.db
 
 # Agent tooling & local metadata
 .agents/
+.claude/
 .freebuff/
 skills-lock.json
 

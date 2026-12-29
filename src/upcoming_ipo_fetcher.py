@@ -15,7 +15,12 @@ import re
 import json
 import time
 import datetime
+import logging
+import threading
 from typing import List, Dict, Any, Optional
+
+logger = logging.getLogger("upcoming_ipo_fetcher")
+_CACHE_LOCK = threading.Lock()
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -25,6 +30,7 @@ from bs4 import BeautifulSoup
 from src.market_data_fetcher import fetch_nifty_history, compute_market_indicators
 
 CACHE_FILE = 'data/processed/upcoming_ipos_cache.json'
+HISTORY_CACHE_FILE = 'data/processed/recent_listed_history_cache.json'
 
 # Curated benchmark of real confirmed upcoming and awaiting-listing Indian IPOs (2024-2026)
 CURATED_UPCOMING_IPOS: List[Dict[str, Any]] = [
@@ -310,11 +316,19 @@ def parse_ipo_date(d_str: str, default_year: Optional[int] = None) -> Optional[d
     day = int(match.group(1))
     mon_str = match.group(2).capitalize()
     today = datetime.date.today()
-    year = int(match.group(3)) if match.group(3) else (default_year or today.year)
+    explicit_year = match.group(3)
+    year = int(explicit_year) if explicit_year else (default_year or today.year)
     if year < 100:
         year += 2000
     try:
-        return datetime.datetime.strptime(f'{day}-{mon_str}-{year}', '%d-%b-%Y').date()
+        dt = datetime.datetime.strptime(f'{day}-{mon_str}-{year}', '%d-%b-%Y').date()
+        # Handle Dec -> Jan year rollover when feed omits explicit year
+        if not explicit_year and default_year is None:
+            if today.month >= 11 and dt.month <= 2:
+                dt = dt.replace(year=year + 1)
+            elif today.month <= 2 and dt.month >= 11:
+                dt = dt.replace(year=year - 1)
+        return dt
     except Exception:
         return None
 
@@ -337,6 +351,198 @@ def parse_numeric(val_str: str) -> Optional[float]:
     return float(match.group(0)) if match else None
 
 
+def _logo_key(name: str) -> str:
+    s = re.sub(r'\b(limited|ltd|india|private|pvt|sme|ipo|mainboard|bse|nse|invit)\b', '', name.lower())
+    return re.sub(r'[^a-z0-9]+', '', s)
+
+
+def match_logo_url(name: str, logo_map: Dict[str, str]) -> Optional[str]:
+    k = _logo_key(name)
+    if not k or not logo_map:
+        return None
+    if k in logo_map:
+        return logo_map[k]
+    if len(k) == 3:
+        return next((v for lk, v in logo_map.items() if lk.endswith(k)), None)
+    return next((v for lk, v in logo_map.items() if len(k) > 3 and (k in lk or lk in k)), None)
+
+
+def _col_idx(headers: List[str], *needles: str, exclude: str = '', default: Optional[int] = None) -> Optional[int]:
+    for i, h in enumerate(headers):
+        if exclude and exclude in h:
+            continue
+        if any(n in h for n in needles):
+            return i
+    return default
+
+
+def _cell(cols: List[str], idx: Optional[int], default: str = '') -> str:
+    return cols[idx] if idx is not None and 0 <= idx < len(cols) else default
+
+
+def _atomic_write_json(path: str, payload: Any) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(tmp_path, 'w', encoding='utf-8') as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_path, path)
+
+
+def fetch_zerodha_logos() -> Dict[str, str]:
+    """Fetch official IPO company logo URLs from Zerodha's public IPO table."""
+    try:
+        r = requests.get('https://zerodha.com/ipo/', headers={'User-Agent': 'Mozilla/5.0'}, timeout=8)
+        if r.status_code != 200:
+            return {}
+        soup = BeautifulSoup(r.text, 'html.parser')
+        logos: Dict[str, str] = {}
+        for tr in soup.select('table tr'):
+            img = tr.find('img')
+            if not img:
+                continue
+            src = img.get('src') or img.get('data-src') or ''
+            if not src.startswith('https://'):
+                continue
+            for a in tr.find_all('a'):
+                txt = a.get_text(' ', strip=True)
+                if not txt:
+                    continue
+                logos[_logo_key(txt)] = src
+                parts = txt.split(None, 1)
+                if len(parts) == 2 and parts[0].isupper():
+                    logos[_logo_key(parts[1])] = src
+        return logos
+    except Exception:
+        return {}
+
+
+def fetch_groww_ipo_feed(days: int = 62) -> Dict[str, Any]:
+    """Fetch Groww's public IPO feed for crisp company logos, open/closed IPOs, and listed history."""
+    result: Dict[str, Any] = {
+        "logos": {},
+        "open": [],
+        "closed_unlisted": [],
+        "recent_listed": [],
+    }
+    try:
+        r = requests.get(
+            'https://groww.in/ipo',
+            headers={'User-Agent': 'Mozilla/5.0'},
+            timeout=10,
+        )
+        if r.status_code != 200:
+            return result
+        soup = BeautifulSoup(r.text, 'html.parser')
+        nd = soup.find('script', id='__NEXT_DATA__')
+        if not nd or not nd.string:
+            return result
+        pp = json.loads(nd.string).get('props', {}).get('pageProps', {})
+        logos = result["logos"]
+        cutoff = datetime.date.today() - datetime.timedelta(days=days)
+
+        for key_name in ('openDataList', 'closedDataList', 'upcomingDataList'):
+            for item in pp.get(key_name, []) or []:
+                cname = (item.get('companyName') or '').strip()
+                logo = (item.get('logoUrl') or '').strip()
+                sid = (item.get('searchId') or '').strip()
+                if cname and logo.startswith('https://'):
+                    k = _logo_key(cname)
+                    if k:
+                        logos[k] = logo
+                    if sid:
+                        sk = _logo_key(re.sub(r'-ipo$', '', sid).replace('-', ' '))
+                        if sk:
+                            logos[sk] = logo
+
+        result["open"] = pp.get('openDataList', []) or []
+        for item in pp.get('closedDataList', []) or []:
+            if not item.get('isListed'):
+                result["closed_unlisted"].append(item)
+                continue
+            ret = item.get('listingReturn')
+            price = item.get('issuePrice')
+            cname = (item.get('companyName') or '').strip()
+            if ret is None or not price or not cname:
+                continue
+            dt: Optional[datetime.date] = None
+            ts = item.get('listingTimestamp')
+            if ts:
+                try:
+                    dt = datetime.datetime.fromtimestamp(float(ts) / 1000.0, tz=datetime.timezone.utc).date()
+                except Exception:
+                    dt = None
+            if dt is None and item.get('closingDate'):
+                try:
+                    dt = datetime.date.fromisoformat(str(item['closingDate'])[:10]) + datetime.timedelta(days=5)
+                except Exception:
+                    dt = None
+            if dt is None or dt < cutoff:
+                continue
+            sub_val = item.get('overallSubscription')
+            result["recent_listed"].append({
+                "date": dt.isoformat(),
+                "month": dt.month,
+                "company_name": cname,
+                "issue_size": 100.0,
+                "total": max(0.5, float(sub_val) if sub_val else 1.0),
+                "offer_price": float(price),
+                "actual_gain": round(float(ret), 1),
+                "logo_url": item.get('logoUrl') or match_logo_url(cname, logos),
+            })
+        return result
+    except Exception as e:
+        logger.warning(f"Groww IPO feed warning: {e}")
+        return result
+
+
+def fetch_groww_closed_subscriptions(closed_items: List[Dict[str, Any]]) -> Dict[str, Dict[str, float]]:
+    """Fetch exact category-wise QIB/HNI/RII/Total demand for closed unlisted IPOs from Groww."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    candidates = [x for x in (closed_items or []) if x.get('searchId') and x.get('companyName')]
+    if not candidates:
+        return {}
+
+    def _fetch_one(item: Dict[str, Any]):
+        sid = item['searchId']
+        try:
+            res = requests.get(
+                f'https://groww.in/ipo/{sid}',
+                headers={'User-Agent': 'Mozilla/5.0'},
+                timeout=6,
+            )
+            if res.status_code != 200:
+                return None
+            nd = BeautifulSoup(res.text, 'html.parser').find('script', id='__NEXT_DATA__')
+            if not nd or not nd.string:
+                return None
+            ipo_data = json.loads(nd.string).get('props', {}).get('pageProps', {}).get('ipoData') or {}
+            rates = {sr.get('category'): float(sr.get('subscriptionRate') or 0.0) for sr in (ipo_data.get('subscriptionRates') or [])}
+            qib = round(rates.get('QIB', 0.0), 2)
+            hni = round(rates.get('NII', 0.0), 2)
+            rii = round(rates.get('RETAIL', 0.0), 2)
+            total = round(rates.get('TOTAL', 0.0), 2)
+            size_rs = float(ipo_data.get('issueSize') or 0.0)
+            size_cr = round(size_rs / 1e7, 2) if size_rs > 0 else 0.0
+            return _logo_key(item['companyName']), {
+                'qib': qib,
+                'hni': hni,
+                'rii': rii,
+                'total': total,
+                'issue_size': size_cr,
+                'subscription_complete': bool(qib > 0 and hni > 0 and rii > 0 and total > 0),
+            }
+        except Exception:
+            return None
+
+    out: Dict[str, Dict[str, float]] = {}
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for pair in ex.map(_fetch_one, candidates):
+            if pair:
+                out[pair[0]] = pair[1]
+    return out
+
+
 def fetch_live_investorgain_ipos() -> List[Dict[str, Any]]:
     """Scrape InvestorGain live IPO GMP table for real-time upcoming Indian IPOs."""
     headers = {
@@ -355,6 +561,16 @@ def fetch_live_investorgain_ipos() -> List[Dict[str, Any]]:
         parsed = []
         rows = table.find_all('tr')
         today = datetime.date.today()
+        hdrs = [c.get_text(' ', strip=True).lower() for c in rows[0].find_all(['th', 'td'])] if rows else []
+        i_name = _col_idx(hdrs, 'name', default=0)
+        i_gmp = _col_idx(hdrs, 'gmp', default=None)
+        i_sub = _col_idx(hdrs, 'sub', default=2)
+        i_price = _col_idx(hdrs, 'price', default=3)
+        i_size = _col_idx(hdrs, 'size', default=4)
+        i_lot = _col_idx(hdrs, 'lot', default=5)
+        i_open = _col_idx(hdrs, 'open', default=6)
+        i_close = _col_idx(hdrs, 'close', default=7)
+        i_list = _col_idx(hdrs, 'listing', default=9)
 
         for row in rows[1:]:
             # Skip repeated mid-table header rows instead of stopping early
@@ -367,10 +583,10 @@ def fetch_live_investorgain_ipos() -> List[Dict[str, Any]]:
                 s.decompose()
 
             cols = [c.get_text(strip=True) for c in row.find_all(['td', 'th'])]
-            if len(cols) < 9:
+            if len(cols) < 8:
                 continue
 
-            raw_name = cols[0]
+            raw_name = _cell(cols, i_name)
             if not raw_name or 'Name' in raw_name:
                 continue
 
@@ -378,14 +594,14 @@ def fetch_live_investorgain_ipos() -> List[Dict[str, Any]]:
             if '@' in raw_name or '[email' in raw_name or 'Listed' in raw_name:
                 continue
 
-            gmp_raw = cols[1] if len(cols) > 1 else ''
-            sub_raw = cols[3] if len(cols) > 3 else ''
-            price_raw = cols[4] if len(cols) > 4 else ''
-            size_raw = cols[5] if len(cols) > 5 else ''
-            lot_raw = cols[6] if len(cols) > 6 else ''
-            open_raw = cols[7] if len(cols) > 7 else 'TBA'
-            close_raw = cols[8] if len(cols) > 8 else 'TBA'
-            listing_raw = cols[10] if len(cols) > 10 else 'TBA'
+            gmp_raw = _cell(cols, i_gmp)
+            sub_raw = _cell(cols, i_sub)
+            price_raw = _cell(cols, i_price)
+            size_raw = _cell(cols, i_size)
+            lot_raw = _cell(cols, i_lot)
+            open_raw = _cell(cols, i_open, 'TBA')
+            close_raw = _cell(cols, i_close, 'TBA')
+            listing_raw = _cell(cols, i_list, 'TBA')
 
             open_clean = re.sub(r'GMP:.*', '', open_raw).strip()
             close_clean = re.sub(r'GMP:.*', '', close_raw).strip()
@@ -411,18 +627,12 @@ def fetch_live_investorgain_ipos() -> List[Dict[str, Any]]:
             price = parse_numeric(price_raw) or 100.0
             size = parse_numeric(size_raw) or 250.0
 
-            # Subscription extraction for Phase 2 prediction
+            # Store real total subscription only; never synthesize fake QIB/HNI/RII multipliers
             total_sub = parse_numeric(sub_raw)
-            if total_sub and total_sub > 0:
-                total_val = round(total_sub, 2)
-                qib_val = round(total_sub * 1.15, 2)
-                hni_val = round(total_sub * 1.35, 2)
-                rii_val = round(max(0.1, total_sub * 0.75), 2)
-            else:
-                total_val = 0.0
-                qib_val = 0.0
-                hni_val = 0.0
-                rii_val = 0.0
+            total_val = round(total_sub, 2) if (total_sub and total_sub > 0) else 0.0
+            qib_val = 0.0
+            hni_val = 0.0
+            rii_val = 0.0
 
             # Determine category
             category = "SME" if ("SME" in raw_name or size < 100.0) else "Mainboard"
@@ -459,7 +669,8 @@ def fetch_live_investorgain_ipos() -> List[Dict[str, Any]]:
                 "qib": qib_val,
                 "hni": hni_val,
                 "rii": rii_val,
-                "total": total_val
+                "total": total_val,
+                "subscription_complete": False,
             })
 
         return parsed
@@ -478,23 +689,26 @@ def get_live_market_context() -> Dict[str, float]:
         nifty_30d = float(latest.get('Nifty_30d_return', 2.1))
         nifty_vol = float(latest.get('Nifty_30d_volatility', 12.8))
         nifty_5d = float(latest.get('Nifty_5d_return', 0.6))
+        nifty_52w = float(latest.get('Nifty_52w_dist', -2.5))
         regime = int(latest.get('Nifty_Bull_Regime', 1))
 
         return {
             "nifty_30d_return": round(nifty_30d, 2),
             "nifty_volatility": round(nifty_vol, 2),
             "nifty_5d_return": round(nifty_5d, 2),
+            "nifty_52w_dist": round(nifty_52w, 2),
             "nifty_bull_regime": regime,
             "trailing_5_gain": 28.4,
             "trailing_ipo_count": 9,
             "as_of_date": str(latest.get('Date', datetime.date.today().isoformat()))
         }
     except Exception as e:
-        print(f"Market context computation fallback: {e}")
+        logger.warning(f"Market context computation fallback: {e}")
         return {
             "nifty_30d_return": 2.5,
             "nifty_volatility": 13.5,
             "nifty_5d_return": 0.8,
+            "nifty_52w_dist": -2.5,
             "nifty_bull_regime": 1,
             "trailing_5_gain": 24.5,
             "trailing_ipo_count": 8,
@@ -518,13 +732,16 @@ def fetch_upcoming_ipos(force_live: bool = False) -> Dict[str, Any]:
                 cached_data = json.load(f)
                 cache_age = time.time() - cached_data.get('cached_at', 0)
                 # Keep cache valid for 2 hours
-                if cache_age < 7200 and len(cached_data.get('ipos', [])) > 0:
+                if cached_data.get('v') == 5 and cache_age < 7200 and len(cached_data.get('ipos', [])) > 0:
                     return cached_data
         except Exception as e:
             print(f"Cache read error: {e}")
 
-    # 2. Attempt live scrape from aggregator feeds
+    # 2. Attempt live scrape from aggregator feeds + official Groww/Zerodha logos
     live_items = fetch_live_investorgain_ipos()
+    groww_feed = fetch_groww_ipo_feed()
+    closed_subs = fetch_groww_closed_subscriptions(groww_feed.get("closed_unlisted", []))
+    logo_map = {**fetch_zerodha_logos(), **groww_feed.get("logos", {})}
 
     # 3. Merge live items with our curated confirmed Indian pipeline
     combined_dict: Dict[str, Dict[str, Any]] = {}
@@ -542,6 +759,7 @@ def fetch_upcoming_ipos(force_live: bool = False) -> Dict[str, Any]:
             # Update GMP, dates, and subscription data if live scrape has newer values
             if item.get('gmp') and item['gmp'] != 'TBA':
                 combined_dict[key]['gmp'] = item['gmp']
+                combined_dict[key]['gmp_percent'] = item.get('gmp_percent', 0.0)
             if item.get('open_date') and item['open_date'] != 'TBA':
                 combined_dict[key]['open_date'] = item['open_date']
             if item.get('close_date') and item['close_date'] != 'TBA':
@@ -552,9 +770,10 @@ def fetch_upcoming_ipos(force_live: bool = False) -> Dict[str, Any]:
                 combined_dict[key]['status'] = item['status']
             if item.get('total') and item['total'] > 0:
                 combined_dict[key]['total'] = item['total']
-                combined_dict[key]['qib'] = item['qib']
-                combined_dict[key]['hni'] = item['hni']
-                combined_dict[key]['rii'] = item['rii']
+                combined_dict[key]['qib'] = item.get('qib', 0.0)
+                combined_dict[key]['hni'] = item.get('hni', 0.0)
+                combined_dict[key]['rii'] = item.get('rii', 0.0)
+                combined_dict[key]['subscription_complete'] = bool(item.get('subscription_complete', False))
 
     today = datetime.date.today()
     all_ipos = []
@@ -574,12 +793,38 @@ def fetch_upcoming_ipos(force_live: bool = False) -> Dict[str, Any]:
     status_priority = {'Bidding Open': 0, 'Bidding Closed': 1, 'Upcoming': 2, 'Pre-IPO Filed': 3}
     all_ipos.sort(key=lambda x: (status_priority.get(x.get('status', ''), 4), -x.get('issue_size', 0)))
 
-    # 4. Attach live macro market context
+    # 4. Attach live macro market context, real closed demand breakdown, and company logos
     market_ctx = get_live_market_context()
     for ipo in all_ipos:
         ipo['market_context'] = market_ctx
+        name_key = _logo_key(ipo.get('company_name', ''))
+        logo = match_logo_url(ipo.get('company_name', ''), logo_map)
+        if logo:
+            ipo['logo_url'] = logo
+        # Only attach verified QIB/HNI/RII/Total demand breakdown to closed IPOs
+        if ipo.get('status') in ('Bidding Closed', 'Allotment Awaited'):
+            sub = closed_subs.get(name_key) or next(
+                (v for sk, v in closed_subs.items() if len(name_key) > 3 and (name_key in sk or sk in name_key)),
+                None,
+            )
+            if sub:
+                ipo['qib'] = sub['qib']
+                ipo['hni'] = sub['hni']
+                ipo['rii'] = sub['rii']
+                if sub['total'] > 0:
+                    ipo['total'] = sub['total']
+                if sub['issue_size'] > 0 and (not ipo.get('issue_size') or ipo['issue_size'] == 250.0):
+                    ipo['issue_size'] = sub['issue_size']
+                ipo['subscription_complete'] = bool(sub['subscription_complete'])
+        else:
+            # Upcoming / Open IPOs cannot have final Phase 2 regression breakdown yet
+            ipo['qib'] = 0.0
+            ipo['hni'] = 0.0
+            ipo['rii'] = 0.0
+            ipo['subscription_complete'] = False
 
     payload = {
+        "v": 5,
         "status": "success",
         "total_count": len(all_ipos),
         "cached_at": time.time(),
@@ -588,14 +833,97 @@ def fetch_upcoming_ipos(force_live: bool = False) -> Dict[str, Any]:
         "ipos": all_ipos
     }
 
-    # Save to disk cache
+    # Save atomically to disk cache
     try:
-        with open(CACHE_FILE, 'w', encoding='utf-8') as f:
-            json.dump(payload, f, indent=2, ensure_ascii=False)
+        with _CACHE_LOCK:
+            _atomic_write_json(CACHE_FILE, payload)
     except Exception as e:
-        print(f"Cache write error: {e}")
+        logger.warning(f"Upcoming IPO cache write error: {e}")
 
     return payload
+
+
+def fetch_recent_listed_ipos(days: int = 62, force_live: bool = False) -> List[Dict[str, Any]]:
+    """Fetch all Indian IPOs listed in the past ~2 months with actual listing gains (2h disk cache)."""
+    os.makedirs(os.path.dirname(HISTORY_CACHE_FILE), exist_ok=True)
+    stale_items: List[Dict[str, Any]] = []
+    if os.path.exists(HISTORY_CACHE_FILE):
+        try:
+            with open(HISTORY_CACHE_FILE, 'r', encoding='utf-8') as f:
+                cached = json.load(f)
+                stale_items = cached.get('items') or []
+                if not force_live and cached.get('v') == 4 and time.time() - cached.get('cached_at', 0) < 7200 and stale_items:
+                    return stale_items
+        except Exception as e:
+            logger.warning(f"History cache read warning: {e}")
+
+    cutoff = datetime.date.today() - datetime.timedelta(days=days)
+    groww_feed = fetch_groww_ipo_feed(days=days)
+    logo_map = {**fetch_zerodha_logos(), **groww_feed.get("logos", {})}
+    items: List[Dict[str, Any]] = []
+    try:
+        r = requests.get(
+            'https://www.investorgain.com/report/ipo-gmp-performance/377/',
+            headers={'User-Agent': 'Mozilla/5.0'},
+            timeout=12,
+        )
+        if r.status_code == 200:
+            soup = BeautifulSoup(r.text, 'html.parser')
+            table = soup.find('table')
+            if table:
+                rows = table.find_all('tr')
+                hdrs = [c.get_text(' ', strip=True).lower() for c in rows[0].find_all(['th', 'td'])] if rows else []
+                i_name = _col_idx(hdrs, 'ipo', default=0)
+                i_date = _col_idx(hdrs, 'listing dt', 'date', default=3)
+                i_size = _col_idx(hdrs, 'size', default=4)
+                i_sub = _col_idx(hdrs, 'sub', default=5)
+                i_price = _col_idx(hdrs, 'price', exclude='listing', default=6)
+                i_gain = _col_idx(hdrs, 'listing price', default=7)
+
+                for tr in rows[1:]:
+                    cols = [c.get_text(' ', strip=True) for c in tr.find_all(['th', 'td'])]
+                    name = _cell(cols, i_name).strip()
+                    dt_raw = _cell(cols, i_date).strip()
+                    gain_raw = _cell(cols, i_gain)
+                    if not name or not dt_raw or not gain_raw:
+                        continue
+                    try:
+                        dt = datetime.datetime.strptime(dt_raw, '%d-%b-%y').date()
+                    except Exception:
+                        continue
+                    if dt < cutoff:
+                        continue
+                    m_gain = re.search(r'\(([-+]?\d+(?:\.\d+)?)%\)', gain_raw)
+                    if not m_gain:
+                        continue
+                    sz_val = parse_numeric(_cell(cols, i_size))
+                    sub_val = parse_numeric(_cell(cols, i_sub))
+                    pr_val = parse_numeric(_cell(cols, i_price))
+                    items.append({
+                        "date": dt.isoformat(),
+                        "month": dt.month,
+                        "company_name": name,
+                        "issue_size": sz_val if sz_val is not None else 100.0,
+                        "total": max(0.5, sub_val if sub_val is not None else 1.0),
+                        "offer_price": pr_val if pr_val is not None else 100.0,
+                        "actual_gain": round(float(m_gain.group(1)), 1),
+                        "logo_url": match_logo_url(name, logo_map),
+                    })
+    except Exception as e:
+        logger.warning(f"Recent listed IPO scrape warning: {e}")
+
+    if not items and groww_feed.get("recent_listed"):
+        items = groww_feed["recent_listed"]
+
+    if items:
+        try:
+            with _CACHE_LOCK:
+                _atomic_write_json(HISTORY_CACHE_FILE, {"v": 4, "cached_at": time.time(), "items": items})
+        except Exception as e:
+            logger.warning(f"History cache write error: {e}")
+        return items
+
+    return stale_items
 
 
 if __name__ == '__main__':

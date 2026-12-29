@@ -26,15 +26,49 @@ def test_upcoming_ipos_filtering_and_predictions():
         assert "@" not in ipo["company_name"], f"Listed tag in company name: {ipo['company_name']}"
         assert "[email" not in ipo["company_name"]
 
-        # 3. If Bidding Closed or has subscription data, predicted_gain and predicted_range must exist
-        if ipo["status"] in ("Bidding Closed", "Allotment Awaited") or (ipo.get("total") and ipo["total"] > 0):
+        # 3. Phase 2 predicted_gain ONLY runs for closed IPOs with complete real demand inputs
+        if ipo["status"] in ("Upcoming", "Pre-IPO Filed", "Bidding Open"):
+            assert ipo.get("is_phase2_available") is False, f"Phase 2 leaked onto {ipo['status']}: {ipo['company_name']}"
+            assert "predicted_gain" not in ipo
+        elif (
+            ipo["status"] in ("Bidding Closed", "Allotment Awaited")
+            and (ipo.get("qib") or 0) > 0
+            and (ipo.get("hni") or 0) > 0
+            and (ipo.get("rii") or 0) > 0
+            and (ipo.get("total") or 0) > 0
+            and ipo.get("subscription_complete", True)
+        ):
+            assert ipo.get("is_phase2_available") is True
             assert "predicted_gain" in ipo, f"Missing predicted_gain for {ipo['company_name']}"
             assert "predicted_range" in ipo, f"Missing predicted_range for {ipo['company_name']}"
             assert isinstance(ipo["predicted_gain"], (int, float))
+        else:
+            assert ipo.get("is_phase2_available") is False
+            assert "predicted_gain" not in ipo
 
         # 4. Phase 1 hot_probability must be present for all
         assert "hot_probability" in ipo
         assert 0.0 <= ipo["hot_probability"] <= 100.0
+
+
+def test_enrichment_blocks_upcoming_and_open_from_phase2():
+    """Ensure Upcoming, Pre-IPO, and Bidding Open IPOs never receive predicted_gain even with partial total."""
+    from api import _enrich_upcoming_ipos
+
+    sample = {
+        "market_regime": {"nifty_30d_return": 2.0, "nifty_volatility": 12.0, "trailing_5_gain": 18.0},
+        "ipos": [
+            {"company_name": "Upcoming Co", "status": "Upcoming", "issue_size": 500, "offer_price": 100, "qib": 0, "hni": 0, "rii": 0, "total": 0},
+            {"company_name": "Open Co", "status": "Bidding Open", "issue_size": 500, "offer_price": 100, "qib": 10, "hni": 12, "rii": 8, "total": 10},
+            {"company_name": "Closed Incomplete Co", "status": "Bidding Closed", "issue_size": 500, "offer_price": 100, "qib": 0, "hni": 0, "rii": 0, "total": 4.2, "subscription_complete": False},
+            {"company_name": "Closed Ready Co", "status": "Bidding Closed", "issue_size": 400, "offer_price": 142, "qib": 27.38, "hni": 118.19, "rii": 17.97, "total": 42.14, "subscription_complete": True},
+        ],
+    }
+    enriched = _enrich_upcoming_ipos(sample)["ipos"]
+    assert enriched[0]["is_phase2_available"] is False and "predicted_gain" not in enriched[0]
+    assert enriched[1]["is_phase2_available"] is False and "predicted_gain" not in enriched[1]
+    assert enriched[2]["is_phase2_available"] is False and "predicted_gain" not in enriched[2]
+    assert enriched[3]["is_phase2_available"] is True and isinstance(enriched[3]["predicted_gain"], float)
 
 
 def test_upcoming_ipo_with_phase2_inputs_predicts_both():

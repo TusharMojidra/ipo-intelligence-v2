@@ -23,25 +23,45 @@ def test_api_health(client):
     assert data["version"] == "2.0"
     assert data["models_loaded"] is True
 
-def test_api_status(client):
+def _make_clerk_token(monkeypatch, sub="user_test_clerk_1", email="status_admin_test@terminal.ai"):
+    import time
+    from types import SimpleNamespace
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    import backend.security as sec_mod
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_key = private_key.public_key()
+    issuer = "https://measured-magpie-58.clerk.accounts.dev"
+    monkeypatch.setenv("CLERK_ISSUER", issuer)
+    monkeypatch.setattr(
+        sec_mod,
+        "_get_clerk_jwk_client",
+        lambda _url: SimpleNamespace(get_signing_key_from_jwt=lambda _tok: SimpleNamespace(key=public_key)),
+    )
+    return jwt.encode(
+        {
+            "sub": sub,
+            "iss": issuer,
+            "email": email,
+            "email_verified": True,
+            "exp": int(time.time()) + 600,
+        },
+        private_key,
+        algorithm="RS256",
+        headers={"kid": "test-clerk-kid"},
+    )
+
+
+def test_api_status(client, monkeypatch):
     res = client.get("/api/status")
     assert res.status_code == 200
     data = res.json()
     assert data["status"] == "ready"
+    assert "models" not in data
 
-    # Authenticated status check gives full model metadata
-    reg_res = client.post("/api/auth/register", json={
-        "email": "status_admin_test@terminal.ai",
-        "password": "ValidPass#2026!"
-    })
-    if reg_res.status_code in (200, 201):
-        token = reg_res.json()["access_token"]
-    else:
-        login_res = client.post("/api/auth/login", json={
-            "email": "status_admin_test@terminal.ai",
-            "password": "ValidPass#2026!"
-        })
-        token = login_res.json()["access_token"]
+    # Authenticated Clerk status check gives full model metadata
+    token = _make_clerk_token(monkeypatch)
     auth_res = client.get("/api/status", headers={"Authorization": f"Bearer {token}"})
     assert auth_res.status_code == 200
     auth_data = auth_res.json()
@@ -66,6 +86,10 @@ def test_api_history(client):
     if len(data) > 0:
         assert "IPO_Name" in data[0]
         assert "Actual_Gain" in data[0]
+        assert "Predicted_Range" in data[0]
+        assert "Pred_Median" in data[0]
+        assert "In_Bucket_80" in data[0]
+        assert "logo_url" in data[0]
 
 def test_api_upcoming_ipos(client):
     res = client.get("/api/upcoming-ipos")
@@ -129,6 +153,7 @@ def test_predict_endpoint_valid(client):
     assert "expected_gain" in data
     assert "range_lower" in data
     assert "range_upper" in data
+    assert abs((data["range_upper"] - data["range_lower"]) - 40.0) <= 0.2
     assert data["range_upper"] >= data["range_lower"]
     assert "benchmarks" in data
     assert "Huber (Best Model)" in data["benchmarks"]
@@ -247,5 +272,77 @@ def test_feedback_validation_errors(client):
         "message": "Valid text"
     })
     assert res.status_code == 422
+
+
+def test_logo_key_normalization():
+    from src.upcoming_ipo_fetcher import _logo_key, match_logo_url, _col_idx, _cell
+    assert _logo_key("Eco Fuel Systems (India) Limited") == _logo_key("Ecofuel Systems India")
+    assert _logo_key("Meta Tech Ventures SME") == "metatechventures"
+    sample_url = "https://zerodha.com/z-connect/wp-content/uploads/2026/12/meta-techventure-logo-300x300.png"
+    assert match_logo_url("Meta Tech Ventures SME", {"metatechsmemetatechventures": sample_url}) == sample_url
+    oyo_url = "https://zerodha.com/z-connect/wp-content/uploads/2026/12/oyo-logo.png"
+    assert match_logo_url("OYO", {"prismoyooyo": oyo_url}) == oyo_url
+
+    hdrs = ["ipo", "symbol", "rating", "listing dt", "size", "sub", "price", "listing price"]
+    assert _col_idx(hdrs, "listing dt") == 3
+    assert _col_idx(hdrs, "price", exclude="listing") == 6
+    assert _col_idx(hdrs, "listing price") == 7
+    assert _cell(["a", "b"], 5, "TBA") == "TBA"
+    assert _logo_key("Neptune Holidays Pvt Ltd") == _logo_key("Neptune Holidays")
+
+
+def test_bearish_regime_zero_preserved(client):
+    res1 = client.post("/api/predict/phase1", json={
+        "company_name": "Bear Test",
+        "issue_size": 500.0,
+        "offer_price": 100.0,
+        "nifty_bull_regime": 0,
+    })
+    assert res1.status_code == 200
+    assert res1.json()["market_regime"] == "Cautious / Bearish"
+
+    res2 = client.post("/api/predict", json={
+        "company_name": "Bear Test",
+        "issue_size": 500.0,
+        "offer_price": 100.0,
+        "qib": 2.0,
+        "hni": 2.0,
+        "rii": 2.0,
+        "total": 2.0,
+        "nifty_bull_regime": 0,
+    })
+    assert res2.status_code == 200
+    assert res2.json()["market_regime"] == "Cautious / Bearish"
+
+
+def test_email_html_escaping():
+    from backend.email_service import _get_verification_html, send_feedback_email
+
+    html_out = _get_verification_html("https://example.com/?t=1", '<script>alert(1)</script>')
+    assert "<script>" not in html_out
+    assert "&lt;script&gt;" in html_out
+
+    fb = send_feedback_email("FB-1", '<img src=x>', "u@example.com", "bug", "<b>Hi</b>", "msg", 5)
+    assert fb["status"] in ("sent", "failed")
+
+
+def test_clerk_config_and_delete_account(client, monkeypatch):
+    cfg = client.get("/api/auth/config")
+    assert cfg.status_code == 200
+    assert cfg.json()["provider"] == "clerk"
+
+    tok = _make_clerk_token(monkeypatch, sub="user_delete_me_1", email="delete_me_user@example.com")
+    me1 = client.get("/api/auth/me", headers={"Authorization": f"Bearer {tok}"})
+    assert me1.status_code == 200
+    assert me1.json()["clerk_id"] if "clerk_id" in me1.json() else me1.json()["email"] == "delete_me_user@example.com"
+
+    del_res = client.delete("/api/auth/me", headers={"Authorization": f"Bearer {tok}"})
+    assert del_res.status_code == 200
+    assert del_res.json()["success"] is True
+
+    # Old custom login routes should no longer exist
+    assert client.post("/api/auth/login", json={"email": "a@b.com", "password": "x"}).status_code in (404, 405)
+    assert client.post("/api/auth/register", json={"email": "a@b.com", "password": "x"}).status_code in (404, 405)
+
 
 

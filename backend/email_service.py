@@ -1,10 +1,13 @@
 import os
+import html
 import smtplib
 import logging
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Optional
 import httpx
+
+PROJECT_CONTACT_EMAIL = os.getenv("PROJECT_CONTACT_EMAIL", "ipo.intelligence.app@gmail.com")
 
 logger = logging.getLogger("email_service")
 
@@ -20,7 +23,9 @@ ENV_MODE = os.getenv("ENVIRONMENT", "development").lower()
 
 
 def _get_verification_html(verify_url: str, full_name: Optional[str]) -> str:
-    greeting = f"Hello {full_name}," if full_name else "Hello,"
+    safe_name = html.escape(full_name.strip(), quote=True) if full_name else ""
+    safe_url = html.escape(verify_url, quote=True)
+    greeting = f"Hello {safe_name}," if safe_name else "Hello,"
     return f"""<!DOCTYPE html>
 <html>
 <head>
@@ -47,12 +52,12 @@ def _get_verification_html(verify_url: str, full_name: Optional[str]) -> str:
     <p>{greeting}</p>
     <p>Thank you for registering on IPO Intelligence Terminal. Please confirm your email address by clicking the button below to activate your quantitative analysis workspace:</p>
     <div>
-      <a href="{verify_url}" rel="noreferrer noopener" class="btn" target="_blank">Verify Email Address</a>
+      <a href="{safe_url}" rel="noreferrer noopener" class="btn" target="_blank">Verify Email Address</a>
     </div>
     <p>This verification link will securely expire in <strong>24 hours</strong>. If you did not create an account, you can safely ignore this email.</p>
     <div class="footer">
       <p>Or paste this URL directly into your browser:</p>
-      <div class="link-alt">{verify_url}</div>
+      <div class="link-alt">{safe_url}</div>
     </div>
   </div>
 </body>
@@ -60,7 +65,9 @@ def _get_verification_html(verify_url: str, full_name: Optional[str]) -> str:
 
 
 def _get_password_reset_html(reset_url: str, full_name: Optional[str]) -> str:
-    greeting = f"Hello {full_name}," if full_name else "Hello,"
+    safe_name = html.escape(full_name.strip(), quote=True) if full_name else ""
+    safe_url = html.escape(reset_url, quote=True)
+    greeting = f"Hello {safe_name}," if safe_name else "Hello,"
     return f"""<!DOCTYPE html>
 <html>
 <head>
@@ -87,13 +94,13 @@ def _get_password_reset_html(reset_url: str, full_name: Optional[str]) -> str:
     <p>{greeting}</p>
     <p>A password reset was requested for your IPO Intelligence Terminal account. Click the button below to choose a new password:</p>
     <div>
-      <a href="{reset_url}" rel="noreferrer noopener" class="btn" target="_blank">Reset Password</a>
+      <a href="{safe_url}" rel="noreferrer noopener" class="btn" target="_blank">Reset Password</a>
     </div>
     <p>For your security, this link will expire in <strong>1 hour</strong>. Once your password is changed, all other active sessions will be automatically terminated.</p>
     <p>If you did not request a password reset, please ignore this email or contact support if you suspect unauthorized activity.</p>
     <div class="footer">
       <p>Or paste this URL directly into your browser:</p>
-      <div class="link-alt">{reset_url}</div>
+      <div class="link-alt">{safe_url}</div>
     </div>
   </div>
 </body>
@@ -213,30 +220,42 @@ def send_feedback_email(
     message: str,
     rating: Optional[int] = None
 ) -> dict:
-    """Dispatches feedback/contact notifications."""
+    """Dispatches feedback/contact notifications safely to official support mailbox."""
+    safe_fid = html.escape(feedback_id, quote=True)
+    safe_name = html.escape(name or "Anonymous", quote=True)
+    safe_email = html.escape(email, quote=True)
+    safe_cat = html.escape(category, quote=True)
+    safe_sub = html.escape(subject, quote=True)
+    safe_msg = html.escape(message, quote=True).replace("\n", "<br/>")
+
     mail_subject = f"[IPO Terminal Feedback] {category.upper()}: {subject} ({feedback_id})"
-    html = f"""<!DOCTYPE html>
+    html_body = f"""<!DOCTYPE html>
 <html>
 <body style="font-family: sans-serif; background: #080C10; color: #fff; padding: 20px;">
-  <h2>New Feedback Ticket: {feedback_id}</h2>
-  <p><strong>From:</strong> {name or 'Anonymous'} &lt;{email}&gt;</p>
-  <p><strong>Category:</strong> {category}</p>
+  <h2>New Feedback Ticket: {safe_fid}</h2>
+  <p><strong>From:</strong> {safe_name} &lt;{safe_email}&gt;</p>
+  <p><strong>Category:</strong> {safe_cat}</p>
   <p><strong>Rating:</strong> {rating or 'N/A'}/5</p>
   <hr/>
-  <p><strong>Subject:</strong> {subject}</p>
-  <p style="background: #111820; padding: 15px; border-radius: 8px;">{message}</p>
+  <p><strong>Subject:</strong> {safe_sub}</p>
+  <p style="background: #111820; padding: 15px; border-radius: 8px;">{safe_msg}</p>
 </body>
 </html>"""
     sent = False
     channel = "dev_console"
-    if RESEND_API_KEY:
-        sent = _send_via_resend(SMTP_FROM_EMAIL, mail_subject, html)
+    active_resend_key = os.getenv("RESEND_API_KEY", RESEND_API_KEY)
+    if active_resend_key:
+        sent = _send_via_resend(PROJECT_CONTACT_EMAIL, mail_subject, html_body)
         channel = "resend"
     elif SMTP_HOST:
-        sent = _send_via_smtp(SMTP_FROM_EMAIL, mail_subject, html)
+        sent = _send_via_smtp(PROJECT_CONTACT_EMAIL, mail_subject, html_body)
         channel = "smtp"
     else:
         logger.info(f"Feedback recorded: {feedback_id} from {email}")
         sent = True
 
-    return {"delivered": sent, "channel": channel}
+    return {
+        "delivered": sent,
+        "status": "sent" if sent else "failed",
+        "channel": channel,
+    }

@@ -15,8 +15,10 @@ class User(Base):
     full_name = Column(String(120), nullable=True)
     hashed_password = Column(String(255), nullable=True)
     avatar_url = Column(String(500), nullable=True)
-    auth_provider = Column(String(50), default="local", nullable=False)  # 'local' | 'google'
+    auth_provider = Column(String(50), default="clerk", nullable=False)  # 'clerk' | 'local' | 'google' | 'apple'
+    clerk_id = Column(String(255), unique=True, index=True, nullable=True)
     google_id = Column(String(255), unique=True, index=True, nullable=True)
+    apple_id = Column(String(255), unique=True, index=True, nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)
     is_verified = Column(Boolean, default=False, nullable=False)
     phone_verified = Column(Boolean, default=False, nullable=False)

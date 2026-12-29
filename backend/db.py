@@ -17,8 +17,12 @@ if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
 connect_args = {}
+engine_kwargs = {"pool_pre_ping": True}
 if DATABASE_URL.startswith("sqlite"):
     connect_args = {"check_same_thread": False}
+else:
+    connect_args = {"connect_timeout": 10}
+    engine_kwargs.update({"pool_recycle": 270, "pool_timeout": 10})
 
 # Ensure data directory exists if sqlite
 if DATABASE_URL.startswith("sqlite:///./"):
@@ -30,7 +34,7 @@ if DATABASE_URL.startswith("sqlite:///./"):
 engine = create_engine(
     DATABASE_URL,
     connect_args=connect_args,
-    pool_pre_ping=True
+    **engine_kwargs,
 )
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -50,22 +54,28 @@ def init_db():
     # Safe dynamic column migrations across both PostgreSQL and SQLite
     with engine.begin() as conn:
         try:
+            is_pg = engine.dialect.name == "postgresql"
             inspector = inspect(conn)
             existing_cols = {c["name"] for c in inspector.get_columns("users")}
 
             columns_to_add = [
                 ("phone_number", "VARCHAR(30)"),
                 ("avatar_url", "VARCHAR(500)"),
-                ("auth_provider", "VARCHAR(50) DEFAULT 'local'"),
+                ("auth_provider", "VARCHAR(50) DEFAULT 'clerk'"),
+                ("clerk_id", "VARCHAR(255)"),
                 ("google_id", "VARCHAR(255)"),
-                ("phone_verified", "BOOLEAN DEFAULT FALSE" if "postgres" in DATABASE_URL else "BOOLEAN DEFAULT 0"),
+                ("apple_id", "VARCHAR(255)"),
+                ("phone_verified", "BOOLEAN DEFAULT FALSE" if is_pg else "BOOLEAN DEFAULT 0"),
                 ("failed_login_attempts", "INTEGER DEFAULT 0"),
-                ("locked_until", "TIMESTAMP WITH TIME ZONE" if "postgres" in DATABASE_URL else "DATETIME"),
-                ("password_changed_at", "TIMESTAMP WITH TIME ZONE" if "postgres" in DATABASE_URL else "DATETIME"),
+                ("locked_until", "TIMESTAMP WITH TIME ZONE" if is_pg else "DATETIME"),
+                ("password_changed_at", "TIMESTAMP WITH TIME ZONE" if is_pg else "DATETIME"),
             ]
 
             for col_name, col_def in columns_to_add:
                 if col_name not in existing_cols:
-                    conn.execute(text(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}"))
+                    if is_pg:
+                        conn.execute(text(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col_name} {col_def}"))
+                    else:
+                        conn.execute(text(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}"))
         except Exception as e:
             raise RuntimeError(f"Database schema migration failed: {e}") from e

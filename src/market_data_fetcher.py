@@ -1,4 +1,5 @@
 import os
+import time
 import datetime
 import numpy as np
 import pandas as pd
@@ -7,21 +8,30 @@ import requests
 DEFAULT_CACHE = 'data/raw/nifty_daily.csv'
 
 
-def fetch_nifty_history(cache_path=DEFAULT_CACHE, force_refresh=False):
-    """Fetch daily Nifty 50 (^NSEI) historical prices from Yahoo Finance with disk caching."""
-    if os.path.exists(cache_path) and not force_refresh:
+def fetch_nifty_history(cache_path=DEFAULT_CACHE, force_refresh=False, max_age_hours: float = 24.0):
+    """Fetch daily Nifty 50 (^NSEI) historical prices from Yahoo Finance with 24h cache refresh."""
+    stale_df = None
+    if os.path.exists(cache_path):
         df = pd.read_csv(cache_path)
         df['Date'] = pd.to_datetime(df['Date'].astype(str).str.split(' ').str[0], format='%Y-%m-%d', errors='coerce')
-        return df.dropna(subset=['Date']).sort_values('Date').reset_index(drop=True)
+        stale_df = df.dropna(subset=['Date']).sort_values('Date').reset_index(drop=True)
+        age_hours = (time.time() - os.path.getmtime(cache_path)) / 3600.0
+        if not force_refresh and age_hours < max_age_hours and len(stale_df) > 0:
+            return stale_df
 
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
     headers = {'User-Agent': 'Mozilla/5.0'}
-    # 2009-01-01 to 2026-06-01
-    url = 'https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI?period1=1230768000&period2=1780000000&interval=1d'
-    
-    response = requests.get(url, headers=headers, timeout=15)
-    response.raise_for_status()
-    payload = response.json()
+    now_ts = int(time.time())
+    url = f'https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI?period1=1230768000&period2={now_ts}&interval=1d'
+
+    try:
+        response = requests.get(url, headers=headers, timeout=15)
+        response.raise_for_status()
+        payload = response.json()
+    except Exception:
+        if stale_df is not None and len(stale_df) > 0:
+            return stale_df
+        raise
 
     chart_res = payload['chart']['result'][0]
     timestamps = chart_res['timestamp']
@@ -45,7 +55,9 @@ def fetch_nifty_history(cache_path=DEFAULT_CACHE, force_refresh=False):
 
     df['Date'] = pd.to_datetime(df['Date'], format='%Y-%m-%d')
     df = df.drop_duplicates(subset=['Date']).sort_values('Date').reset_index(drop=True)
-    df.to_csv(cache_path, index=False)
+    tmp_path = f"{cache_path}.{os.getpid()}.tmp"
+    df.to_csv(tmp_path, index=False)
+    os.replace(tmp_path, cache_path)
     print(f"Cached {len(df)} daily Nifty 50 bars to {cache_path}")
     return df
 
